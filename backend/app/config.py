@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_host: str = "http://localhost:3000"
+    nextauth_secret: str = ""
     max_documents_per_user: int = 3
     max_pages_per_document: int = 10
     max_file_size_mb: int = 100
@@ -28,6 +29,7 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        extra = "ignore"
 
 
 settings = Settings()

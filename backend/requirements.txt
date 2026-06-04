@@ -41,3 +41,4 @@ pydantic-settings>=2.6.0
 pytest>=8.0.0
 pytest-asyncio>=0.24.0
 fakeredis[py]>=2.26.0
+aiosqlite>=0.20.0

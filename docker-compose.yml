@@ -40,6 +40,7 @@ services:
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
       - LANGFUSE_HOST=${LANGFUSE_HOST}
+      - NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
     extra_hosts:
       - "host-gateway:host-gateway"
     volumes:
@@ -67,6 +68,7 @@ services:
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
       - LANGFUSE_HOST=${LANGFUSE_HOST}
+      - NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
     extra_hosts:
       - "host-gateway:host-gateway"
     volumes:
