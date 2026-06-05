@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import { SessionProvider } from "next-auth/react";
+import { CopilotKit } from "@copilotkit/react-core";
 import { Header } from "@/components/Header";
 import { auth } from "@/lib/auth";
+import "@copilotkit/react-ui/styles.css";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -14,10 +16,12 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   return (
     <html lang="en">
       <body>
-        <SessionProvider session={session}>
-          <Header />
-          {children}
-        </SessionProvider>
+        <CopilotKit runtimeUrl="/api/copilotkit">
+          <SessionProvider session={session}>
+            <Header />
+            {children}
+          </SessionProvider>
+        </CopilotKit>
       </body>
     </html>
   );
