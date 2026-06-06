@@ -60,5 +60,9 @@ class RedisClient:
         result = await client.exists(key)
         return bool(result)
 
+    async def ttl(self, key: str) -> int:
+        client = self._ensure_connected()
+        return await client.ttl(key)
+
 
 redis_client = RedisClient()
