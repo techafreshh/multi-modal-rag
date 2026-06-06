@@ -1,4 +1,5 @@
 import uuid
+from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
@@ -96,3 +97,15 @@ def override_get_session(db_session: AsyncSession):
     async def _override():
         yield db_session
     return _override
+
+
+@pytest_asyncio.fixture
+async def minio_service():
+    from app.services.minio_service import minio_service as _svc
+
+    mock = MagicMock()
+    _svc._client = mock
+    _svc._ready = True
+    yield _svc, mock
+    _svc._ready = False
+    _svc._client = None
