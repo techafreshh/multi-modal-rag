@@ -109,3 +109,67 @@ async def minio_service():
     yield _svc, mock
     _svc._ready = False
     _svc._client = None
+
+
+@pytest.fixture(scope="session")
+def celery_app():
+    from celery_worker import app as _app
+
+    saved = {
+        "task_always_eager": _app.conf.task_always_eager,
+        "task_store_eager_result": _app.conf.task_store_eager_result,
+    }
+    _app.conf.task_always_eager = True
+    _app.conf.task_store_eager_result = False
+    yield _app
+    _app.conf.task_always_eager = saved["task_always_eager"]
+    _app.conf.task_store_eager_result = saved["task_store_eager_result"]
+
+
+@pytest.fixture
+def langfuse_monitor():
+    from app.services.langfuse_monitor import langfuse_monitor as _mon
+
+    mock = MagicMock()
+    _mon._client = mock
+    _mon._ready = True
+    yield _mon, mock
+    _mon._ready = False
+    _mon._client = None
+
+
+@pytest.fixture
+def celery_inspect(monkeypatch):
+    from celery_worker import app as _app
+
+    inspect_mock = MagicMock()
+    inspect_mock.return_value.ping.return_value = {
+        "celery@worker1": {"ok": "pong"}
+    }
+    monkeypatch.setattr(_app.control, "inspect", inspect_mock)
+    return inspect_mock
+
+
+@pytest.fixture
+def sync_engine(tmp_path):
+    from sqlalchemy import create_engine
+
+    from app.db import Base
+
+    db_file = tmp_path / "test_sync.db"
+    engine = create_engine(f"sqlite:///{db_file}")
+    Base.metadata.create_all(engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def sync_db_session(sync_engine):
+    from sqlalchemy.orm import sessionmaker
+
+    SessionFactory = sessionmaker(bind=sync_engine, expire_on_commit=False)
+    session = SessionFactory()
+    try:
+        yield session
+    finally:
+        session.close()

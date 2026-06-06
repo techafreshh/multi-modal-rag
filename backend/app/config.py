@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     max_pages_per_document: int = 10
     max_file_size_mb: int = 100
     max_uploads_per_hour: int = 5
+    celery_result_db: int = 1
+    langfuse_task_error_enabled: bool = True
 
     class Config:
         env_file = ".env"
