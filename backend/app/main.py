@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import settings
+from app.routers import upload
 from app.services.minio_service import minio_service
 from app.services.qdrant_setup import qdrant_client
 from app.services.redis_client import redis_client
@@ -26,6 +27,8 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+app.include_router(upload.router)
 
 
 @app.get("/health")
