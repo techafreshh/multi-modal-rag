@@ -1,12 +1,18 @@
+import logging
 from contextlib import asynccontextmanager
 
+from celery.signals import worker_ready, worker_shutdown
 from fastapi import FastAPI
 
 from app.config import settings
-from app.routers import upload
+from app.routers import health, upload
+from app.services.langfuse_monitor import langfuse_monitor
 from app.services.minio_service import minio_service
 from app.services.qdrant_setup import qdrant_client
 from app.services.redis_client import redis_client
+from celery_worker import app as celery_app
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -14,9 +20,11 @@ async def lifespan(app: FastAPI):
     await qdrant_client.connect()
     await redis_client.connect()
     minio_service.connect()
+    langfuse_monitor.connect()
     try:
         yield
     finally:
+        langfuse_monitor.disconnect()
         minio_service.disconnect()
         await redis_client.disconnect()
         await qdrant_client.disconnect()
@@ -28,9 +36,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.include_router(health.router)
 app.include_router(upload.router)
 
 
-@app.get("/health")
-async def health():
-    return {"status": "ok", "version": "0.1.0"}
+@worker_ready.connect
+def _on_worker_ready(sender=None, **kwargs):
+    logger.info("celery worker ready: %s", sender)
+
+
+@worker_shutdown.connect
+def _on_worker_shutdown(sender=None, **kwargs):
+    logger.info("celery worker shutting down: %s", sender)
