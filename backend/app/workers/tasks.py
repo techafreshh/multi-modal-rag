@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy.engine import make_url
 
 from app.config import settings
-from app.db.models import Document
+from app.db.models import Document, Image
 from app.services.docling_parser import ParseResult, docling_parser
+from app.services.image_captioner import image_captioner
 from app.services.langfuse_monitor import langfuse_monitor
 from app.services.minio_service import minio_service
 from celery_worker import app
@@ -55,6 +56,7 @@ def _download_pdf_to_temp(bucket: str, object_path: str, dest_dir: Path) -> Path
 )
 def process_pdf(self, document_id: str) -> dict:
     engine = _build_sync_engine()
+    workdir: Path | None = None
     try:
         with Session(engine) as session:
             doc = session.get(Document, uuid.UUID(document_id))
@@ -69,32 +71,65 @@ def process_pdf(self, document_id: str) -> dict:
             session.commit()
 
             workdir = Path(tempfile.mkdtemp(prefix=f"docling_{document_id}_"))
-            try:
-                pdf_path = _download_pdf_to_temp(
-                    settings.minio_bucket_temp,
-                    doc.minio_path,
-                    workdir,
-                )
-                self.update_state(
-                    state="PROGRESS",
-                    meta={
-                        "step": "parsing_pdf",
-                        "current": 2,
-                        "total": 5,
-                        "page_count": doc.page_count,
-                    },
-                )
-                parse_result = docling_parser.parse(pdf_path)
-                _parse_cache[str(document_id)] = parse_result
-            finally:
-                if workdir.exists():
-                    shutil.rmtree(workdir, ignore_errors=True)
+            pdf_path = _download_pdf_to_temp(
+                settings.minio_bucket_temp,
+                doc.minio_path,
+                workdir,
+            )
+            self.update_state(
+                state="PROGRESS",
+                meta={
+                    "step": "parsing_pdf",
+                    "current": 2,
+                    "total": 5,
+                    "page_count": doc.page_count,
+                },
+            )
+            parse_result = docling_parser.parse(pdf_path)
+            _parse_cache[str(document_id)] = parse_result
 
             self.update_state(
                 state="PROGRESS",
-                meta={"step": "captioning", "current": 3, "total": 5},
+                meta={
+                    "step": "captioning_images",
+                    "current": 3,
+                    "total": 5,
+                    "image_count": len(parse_result.images),
+                },
             )
-            time.sleep(0.01)
+            for idx, image in enumerate(parse_result.images, start=1):
+                image_bytes = Path(image.local_path).read_bytes()
+                object_name = (
+                    f"images/{doc.user_id}/{doc.id}/"
+                    f"page_{image.page_number}_img_{image.image_index}.png"
+                )
+                minio_service.upload_file(
+                    settings.minio_bucket_images,
+                    object_name,
+                    image_bytes,
+                    len(image_bytes),
+                )
+                caption_text = image_captioner.caption(image.local_path)
+                image_row = Image(
+                    user_id=doc.user_id,
+                    doc_id=doc.id,
+                    minio_path=object_name,
+                    caption=caption_text,
+                    page_number=image.page_number,
+                )
+                session.add(image_row)
+                session.flush()
+                self.update_state(
+                    state="PROGRESS",
+                    meta={
+                        "step": "captioning_images",
+                        "current": 3,
+                        "total": 5,
+                        "image_count": len(parse_result.images),
+                        "captioned": idx,
+                    },
+                )
+            session.commit()
 
             self.update_state(
                 state="PROGRESS",
@@ -126,6 +161,8 @@ def process_pdf(self, document_id: str) -> dict:
         raise
     finally:
         _parse_cache.pop(str(document_id), None)
+        if workdir is not None and workdir.exists():
+            shutil.rmtree(workdir, ignore_errors=True)
         engine.dispose()
 
     self.update_state(
