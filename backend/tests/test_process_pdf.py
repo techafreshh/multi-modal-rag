@@ -1,11 +1,12 @@
 import uuid
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from minio.error import S3Error
-from sqlalchemy import select
 
 from app.db.models import Document, User
+from app.services.docling_parser import ParseResult
 from app.workers import tasks
 from app.workers.tasks import process_pdf
 
@@ -18,6 +19,35 @@ def _no_backend_update_state():
     process_pdf.update_state = _noop
     yield
     process_pdf.update_state = original
+
+
+@pytest.fixture(autouse=True)
+def _mock_minio_and_parser(monkeypatch, tmp_path):
+    from app.services.minio_service import minio_service as _svc
+
+    _svc._client = MagicMock()
+    _svc._ready = True
+
+    fake_bytes = b"%PDF-1.4\nfake\n"
+
+    def _fake_download(bucket, object_path, dest_dir):
+        target = dest_dir / "input.pdf"
+        target.write_bytes(fake_bytes)
+        return target
+
+    monkeypatch.setattr(tasks, "_download_pdf_to_temp", _fake_download)
+
+    fake_result = ParseResult(page_count=2, markdown="# fake", images=[])
+
+    def _fake_parse(pdf_path):
+        return fake_result
+
+    monkeypatch.setattr(tasks.docling_parser, "parse", _fake_parse)
+
+    yield
+
+    _svc._ready = False
+    _svc._client = None
 
 
 @pytest.fixture
@@ -187,6 +217,66 @@ class TestNoLangfuse:
 
         doc = make_document()
         with pytest.raises(ValueError):
+            process_pdf.apply(args=[str(doc.id)]).get()
+
+        sync_db_session.expire_all()
+        refreshed = sync_db_session.get(Document, doc.id)
+        assert refreshed.status == "failed"
+
+
+class TestParsingPdf:
+    def test_calls_docling_parser(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+    ):
+        seen_paths: list[Path] = []
+
+        def _spy_parse(pdf_path):
+            seen_paths.append(pdf_path)
+            return ParseResult(page_count=3, markdown="# x", images=[])
+
+        monkeypatch.setattr(tasks.docling_parser, "parse", _spy_parse)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert len(seen_paths) == 1
+        assert isinstance(seen_paths[0], Path)
+        assert seen_paths[0].name == "input.pdf"
+
+    def test_parse_cache_lifecycle(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+    ):
+        from app.workers import tasks as tasks_module
+
+        fake = ParseResult(page_count=4, markdown="# cached", images=[])
+        parse_called_with: list[Path] = []
+
+        def _spy_parse(pdf_path):
+            parse_called_with.append(pdf_path)
+            return fake
+
+        monkeypatch.setattr(tasks.docling_parser, "parse", _spy_parse)
+
+        doc = make_document()
+        tasks_module._parse_cache.pop(str(doc.id), None)
+
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert len(parse_called_with) == 1
+        assert str(doc.id) not in tasks_module._parse_cache
+
+    def test_corrupt_pdf_marks_failed(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+    ):
+        from app.services.docling_parser import DoclingParseError
+
+        def _raise_parse(pdf_path):
+            raise DoclingParseError("corrupt")
+
+        monkeypatch.setattr(tasks.docling_parser, "parse", _raise_parse)
+
+        doc = make_document()
+        with pytest.raises(DoclingParseError, match="corrupt"):
             process_pdf.apply(args=[str(doc.id)]).get()
 
         sync_db_session.expire_all()

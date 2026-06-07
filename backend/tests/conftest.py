@@ -1,4 +1,5 @@
 import uuid
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,6 +15,65 @@ from app.services.qdrant_setup import QdrantClientWrapper
 from app.services.redis_client import RedisClient
 
 TEST_NEXTAUTH_SECRET = "test-secret-key-for-jwt-signing"
+
+
+@pytest.fixture
+def tiny_pdf_bytes():
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.draw_rect(pymupdf.Rect(100, 100, 200, 200))
+    page.insert_text(pymupdf.Point(50, 50), "hello")
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10), 0)
+    pix.clear_with(255)
+    img_data = pix.tobytes("png")
+    page.insert_image(pymupdf.Rect(50, 200, 100, 250), stream=img_data)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+@pytest.fixture
+def multipage_pdf_bytes():
+    import pymupdf
+
+    doc = pymupdf.open()
+    for i in range(2):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text(pymupdf.Point(50, 50), f"page {i + 1}")
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10), 0)
+        pix.clear_with(255)
+        img_data = pix.tobytes("png")
+        page.insert_image(pymupdf.Rect(50, 200, 100, 250), stream=img_data)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+@pytest.fixture
+def tmp_pdf_path(tmp_path, tiny_pdf_bytes):
+    target = tmp_path / "input.pdf"
+    target.write_bytes(tiny_pdf_bytes)
+    return target
+
+
+@pytest.fixture
+def mock_minio_fget_object(monkeypatch):
+    from app.services.minio_service import minio_service as _svc
+
+    _svc._client = MagicMock()
+    _svc._ready = True
+
+    def _fake_fget_object(bucket_name, object_name, file_path):
+        Path(file_path).write_bytes(b"%PDF-1.4\nfake\n")
+
+    original_fget = getattr(_svc._client, "fget_object", None)
+    _svc._client.fget_object = _fake_fget_object
+    yield _svc
+
+    _svc._ready = False
+    _svc._client = None
 
 
 @pytest_asyncio.fixture

@@ -1,5 +1,8 @@
+import shutil
+import tempfile
 import time
 import uuid
+from pathlib import Path
 
 from celery.utils.log import get_task_logger
 from minio.error import S3Error
@@ -10,10 +13,14 @@ from sqlalchemy.engine import make_url
 
 from app.config import settings
 from app.db.models import Document
+from app.services.docling_parser import ParseResult, docling_parser
 from app.services.langfuse_monitor import langfuse_monitor
+from app.services.minio_service import minio_service
 from celery_worker import app
 
 logger = get_task_logger(__name__)
+
+_parse_cache: dict[str, ParseResult] = {}
 
 
 def _build_sync_engine() -> Engine:
@@ -27,6 +34,13 @@ def _build_sync_engine() -> Engine:
         database=src.database,
     )
     return create_engine(sync_url, pool_pre_ping=True)
+
+
+def _download_pdf_to_temp(bucket: str, object_path: str, dest_dir: Path) -> Path:
+    client = minio_service._ensure_connected()
+    target = dest_dir / "input.pdf"
+    client.fget_object(bucket_name=bucket, object_name=object_path, file_path=str(target))
+    return target
 
 
 @app.task(
@@ -43,22 +57,38 @@ def process_pdf(self, document_id: str) -> dict:
     engine = _build_sync_engine()
     try:
         with Session(engine) as session:
+            doc = session.get(Document, uuid.UUID(document_id))
+            if doc is None:
+                raise ValueError(f"Document {document_id} not found")
+
             self.update_state(
                 state="PROGRESS",
                 meta={"step": "parsing", "current": 1, "total": 5},
             )
-            session.execute(
-                update(Document)
-                .where(Document.id == uuid.UUID(document_id))
-                .values(status="parsing")
-            )
+            doc.status = "parsing"
             session.commit()
 
-            self.update_state(
-                state="PROGRESS",
-                meta={"step": "parsing_pdf", "current": 2, "total": 5},
-            )
-            time.sleep(0.01)
+            workdir = Path(tempfile.mkdtemp(prefix=f"docling_{document_id}_"))
+            try:
+                pdf_path = _download_pdf_to_temp(
+                    settings.minio_bucket_temp,
+                    doc.minio_path,
+                    workdir,
+                )
+                self.update_state(
+                    state="PROGRESS",
+                    meta={
+                        "step": "parsing_pdf",
+                        "current": 2,
+                        "total": 5,
+                        "page_count": doc.page_count,
+                    },
+                )
+                parse_result = docling_parser.parse(pdf_path)
+                _parse_cache[str(document_id)] = parse_result
+            finally:
+                if workdir.exists():
+                    shutil.rmtree(workdir, ignore_errors=True)
 
             self.update_state(
                 state="PROGRESS",
@@ -72,11 +102,7 @@ def process_pdf(self, document_id: str) -> dict:
             )
             time.sleep(0.01)
 
-            session.execute(
-                update(Document)
-                .where(Document.id == uuid.UUID(document_id))
-                .values(status="completed")
-            )
+            doc.status = "completed"
             session.commit()
     except (S3Error, ConnectionError, OSError) as exc:
         self.update_state(
@@ -86,12 +112,10 @@ def process_pdf(self, document_id: str) -> dict:
         raise
     except Exception as exc:
         with Session(engine) as session:
-            session.execute(
-                update(Document)
-                .where(Document.id == uuid.UUID(document_id))
-                .values(status="failed")
-            )
-            session.commit()
+            failed_doc = session.get(Document, uuid.UUID(document_id))
+            if failed_doc is not None:
+                failed_doc.status = "failed"
+                session.commit()
         langfuse_monitor.record_task_error(
             "process_pdf",
             document_id,
@@ -101,6 +125,7 @@ def process_pdf(self, document_id: str) -> dict:
         self.update_state(state="FAILURE", meta={"error": str(exc)})
         raise
     finally:
+        _parse_cache.pop(str(document_id), None)
         engine.dispose()
 
     self.update_state(
