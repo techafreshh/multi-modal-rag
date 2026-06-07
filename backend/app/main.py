@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 from app.config import settings
 from app.routers import health, upload
+from app.services.embedder import embedder
 from app.services.image_captioner import image_captioner
 from app.services.langfuse_monitor import langfuse_monitor
 from app.services.minio_service import minio_service
@@ -44,10 +45,12 @@ app.include_router(upload.router)
 @worker_ready.connect
 def _on_worker_ready(sender=None, **kwargs):
     image_captioner.connect()
+    embedder.connect()
     logger.info("celery worker ready: %s", sender)
 
 
 @worker_shutdown.connect
 def _on_worker_shutdown(sender=None, **kwargs):
     image_captioner.disconnect()
+    embedder.disconnect()
     logger.info("celery worker shutting down: %s", sender)

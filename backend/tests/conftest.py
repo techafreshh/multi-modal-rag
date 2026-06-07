@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.db import Base
 from app.db.engine import get_session
+from app.services.docling_parser import ExtractedImage
 from app.services.qdrant_setup import QdrantClientWrapper
 from app.services.redis_client import RedisClient
 
@@ -287,3 +288,82 @@ def sync_db_session(sync_engine):
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture
+def mock_embedder_model(monkeypatch):
+    from app.services import embedder as embedder_module
+    from app.services.embedder import EMBEDDING_DIM
+
+    class _FakeVector:
+        def __init__(self, value: float) -> None:
+            self._value = value
+
+        def tolist(self) -> list[float]:
+            return [self._value] * EMBEDDING_DIM
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def encode(self, texts, **kwargs):
+            self.calls.append({"texts": list(texts), "kwargs": dict(kwargs)})
+            return [_FakeVector(0.01) for _ in texts]
+
+    fake_model = _FakeModel()
+    saved_qdrant = embedder_module.embedder._qdrant
+    embedder_module.embedder._model = fake_model
+    if saved_qdrant is None:
+        embedder_module.embedder._qdrant = MagicMock()
+    embedder_module.embedder._ready = True
+    yield embedder_module.embedder, fake_model
+
+    embedder_module.embedder._ready = False
+    embedder_module.embedder._model = None
+    embedder_module.embedder._qdrant = saved_qdrant
+
+
+@pytest.fixture
+def mock_qdrant_upsert(monkeypatch):
+    from app.services import embedder as embedder_module
+
+    mock_client = MagicMock()
+    saved_model = embedder_module.embedder._model
+    embedder_module.embedder._qdrant = mock_client
+    if saved_model is None:
+        embedder_module.embedder._model = MagicMock()
+    embedder_module.embedder._ready = True
+    yield embedder_module.embedder, mock_client
+
+    embedder_module.embedder._ready = False
+    embedder_module.embedder._qdrant = None
+    embedder_module.embedder._model = saved_model
+
+
+@pytest.fixture
+def tiny_chapter_markdown() -> dict[int, str]:
+    return {
+        1: "# Chapter 1\n\nThis is a short paragraph on page one for testing.",
+        2: (
+            "## Section A\n\n"
+            "First section content with more than ten characters.\n\n"
+            "## Section B\n\n"
+            "Second section content with more than ten characters.\n\n"
+            "### Subsection B1\n\n"
+            "Subsection content here."
+        ),
+        3: ("Long section text that exceeds the char window threshold. " * 60),
+    }
+
+
+@pytest.fixture
+def tiny_extracted_image(tmp_path: Path, tiny_png_bytes: bytes) -> ExtractedImage:
+    img_path = tmp_path / "page_1_0.png"
+    img_path.write_bytes(tiny_png_bytes)
+    return ExtractedImage(
+        page_number=1,
+        image_index=0,
+        local_path=str(img_path),
+        width=1,
+        height=1,
+    )
