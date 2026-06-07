@@ -1,12 +1,11 @@
 import shutil
 import tempfile
-import time
 import uuid
 from pathlib import Path
 
 from celery.utils.log import get_task_logger
 from minio.error import S3Error
-from sqlalchemy import URL, create_engine, update
+from sqlalchemy import URL, create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import make_url
@@ -14,6 +13,7 @@ from sqlalchemy.engine import make_url
 from app.config import settings
 from app.db.models import Document, Image
 from app.services.docling_parser import ParseResult, docling_parser
+from app.services.embedder import embedder
 from app.services.image_captioner import image_captioner
 from app.services.langfuse_monitor import langfuse_monitor
 from app.services.minio_service import minio_service
@@ -135,7 +135,66 @@ def process_pdf(self, document_id: str) -> dict:
                 state="PROGRESS",
                 meta={"step": "embedding", "current": 4, "total": 5},
             )
-            time.sleep(0.01)
+            chunks = embedder.chunk_markdown(parse_result.page_texts)
+
+            image_rows = (
+                session.query(Image)
+                .filter(Image.doc_id == doc.id)
+                .order_by(Image.page_number, Image.id)
+                .all()
+            )
+            captions_by_page: dict[int, list[str]] = {}
+            for row in image_rows:
+                if row.caption and row.caption.strip():
+                    captions_by_page.setdefault(row.page_number, []).append(row.caption)
+
+            pairs = embedder.augment_text_with_captions(chunks, captions_by_page)
+
+            self.update_state(
+                state="PROGRESS",
+                meta={
+                    "step": "embedding",
+                    "current": 4,
+                    "total": 5,
+                    "chunk_count": len(pairs),
+                    "caption_count": len(image_rows),
+                },
+            )
+
+            points: list[tuple[str, list[float], dict]] = []
+            if pairs:
+                embedding_inputs = [_inp for _chunk, _inp in pairs]
+                vectors = embedder.embed_texts(embedding_inputs)
+                for (chunk, _inp), vec in zip(pairs, vectors):
+                    points.append(
+                        embedder.build_text_point(doc.id, doc.user_id, chunk, vec)
+                    )
+
+            for row in image_rows:
+                if not row.caption or not row.caption.strip():
+                    continue
+                vec = embedder.embed_texts([row.caption])[0]
+                presigned = minio_service.get_presigned_url(
+                    settings.minio_bucket_images, row.minio_path
+                )
+                points.append(
+                    embedder.build_caption_point(
+                        doc.id, doc.user_id, row.minio_path, row.caption, row.page_number, vec, presigned
+                    )
+                )
+
+            embedder.upsert_points(points)
+
+            self.update_state(
+                state="PROGRESS",
+                meta={
+                    "step": "embedding",
+                    "current": 4,
+                    "total": 5,
+                    "chunks_embedded": len(pairs),
+                    "captions_embedded": len(image_rows),
+                },
+            )
 
             doc.status = "completed"
             session.commit()

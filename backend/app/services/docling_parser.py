@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class DoclingParseError(Exception):
@@ -21,6 +21,7 @@ class ParseResult(BaseModel):
     page_count: int
     markdown: str
     images: list[ExtractedImage]
+    page_texts: dict[int, str] = Field(default_factory=dict)
 
 
 class DoclingParser:
@@ -80,10 +81,16 @@ class DoclingParser:
                     height=pil_image.height,
                 )
             )
+        page_texts: dict[int, str] = {}
+        for page_no, page in result.document.pages.items():
+            page_texts[page_no] = page.export_to_markdown(
+                image_mode=ImageRefMode.PLACEHOLDER
+            )
         return ParseResult(
             page_count=len(result.document.pages),
             markdown=markdown,
             images=images,
+            page_texts=page_texts,
         )
 
 

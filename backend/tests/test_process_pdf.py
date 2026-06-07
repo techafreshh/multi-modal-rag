@@ -23,8 +23,9 @@ def _no_backend_update_state():
 
 
 @pytest.fixture(autouse=True)
-def _mock_minio_and_parser(monkeypatch, tmp_path):
+def _mock_minio_and_parser(monkeypatch, tmp_path, request):
     from app.services.minio_service import minio_service as _svc
+    from app.services.embedder import Embedder, embedder as _emb
 
     _svc._client = MagicMock()
     _svc._ready = True
@@ -49,6 +50,32 @@ def _mock_minio_and_parser(monkeypatch, tmp_path):
         return f"caption for {Path(image_path).name}"
 
     monkeypatch.setattr(tasks.image_captioner, "caption", _fake_caption)
+
+    if "TestEmbeddingPdf" not in request.node.nodeid:
+        if "TestFailure" in request.node.nodeid or "TestNoLangfuse" in request.node.nodeid:
+            monkeypatch.setattr(
+                _emb, "chunk_markdown",
+                lambda _texts: (_ for _ in ()).throw(ValueError("boom")),
+            )
+        else:
+            monkeypatch.setattr(_emb, "upsert_points", lambda _points: None)
+            monkeypatch.setattr(_emb, "chunk_markdown", lambda _texts: [])
+            monkeypatch.setattr(
+                _emb, "augment_text_with_captions",
+                lambda chunks, _caps: [(c, c.text) for c in chunks],
+            )
+            monkeypatch.setattr(
+                _emb, "embed_texts",
+                lambda texts, *, prefix=None: [[0.01] * 768 for _ in texts],
+            )
+            monkeypatch.setattr(
+                _emb, "build_text_point",
+                lambda d, u, c, v: ("pid", v, {"stub": True}),
+            )
+            monkeypatch.setattr(
+                _emb, "build_caption_point",
+                lambda d, u, mp, cap, p, v, url: ("pid", v, {"stub": True}),
+            )
 
     yield
 
@@ -133,19 +160,14 @@ class TestStateTransitions:
             "parsing_pdf",
             "captioning_images",
             "embedding",
-            "completed",
+            "embedding",
         ]
 
 
 class TestFailure:
     def test_marks_failed_on_unexpected_exception(
-        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+        self, celery_app, patched_engine, make_document, sync_db_session
     ):
-        def _raise(*_args, **_kwargs):
-            raise ValueError("boom")
-
-        monkeypatch.setattr(tasks.time, "sleep", _raise)
-
         doc = make_document()
         with pytest.raises(ValueError, match="boom"):
             process_pdf.apply(args=[str(doc.id)]).get()
@@ -160,15 +182,9 @@ class TestFailure:
         patched_engine,
         make_document,
         sync_db_session,
-        monkeypatch,
         langfuse_monitor,
     ):
         _mon, mock_client = langfuse_monitor
-
-        def _raise(*_args, **_kwargs):
-            raise ValueError("boom")
-
-        monkeypatch.setattr(tasks.time, "sleep", _raise)
 
         doc = make_document()
         with pytest.raises(ValueError):
@@ -187,16 +203,10 @@ class TestFailure:
         patched_engine,
         make_document,
         sync_db_session,
-        monkeypatch,
         langfuse_monitor,
     ):
         _mon, mock_client = langfuse_monitor
         mock_client.create_event.side_effect = ConnectionError("langfuse down")
-
-        def _raise(*_args, **_kwargs):
-            raise ValueError("boom")
-
-        monkeypatch.setattr(tasks.time, "sleep", _raise)
 
         doc = make_document()
         with pytest.raises(ValueError):
@@ -209,17 +219,12 @@ class TestFailure:
 
 class TestNoLangfuse:
     def test_graceful_skip_when_keys_absent(
-        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+        self, celery_app, patched_engine, make_document, sync_db_session
     ):
         from app.services.langfuse_monitor import langfuse_monitor as _mon
 
         _mon._ready = False
         _mon._client = None
-
-        def _raise(*_args, **_kwargs):
-            raise ValueError("boom")
-
-        monkeypatch.setattr(tasks.time, "sleep", _raise)
 
         doc = make_document()
         with pytest.raises(ValueError):
@@ -442,6 +447,205 @@ class TestCaptioningPdf:
         assert rows == []
 
 
+class TestEmbeddingPdf:
+    def test_chunks_markdown_and_upserts(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, mock_embedder_model, mock_qdrant_upsert
+    ):
+        from app.services.embedder import Embedder, embedder as _emb
+
+        page_texts = {1: "This is page one with content for embedding.", 2: "Page two content here also."}
+        parse_with_text = ParseResult(
+            page_count=2, markdown="# fake", images=[], page_texts=page_texts
+        )
+        monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: parse_with_text)
+
+        seen_chunk_input: list[dict] = []
+
+        def _spy_chunk(page_texts):
+            seen_chunk_input.append(page_texts)
+            return Embedder.chunk_markdown(_emb, page_texts)
+
+        monkeypatch.setattr(_emb, "chunk_markdown", _spy_chunk)
+
+        captured_points: list = []
+
+        def _spy_upsert(points):
+            captured_points.extend(points)
+
+        monkeypatch.setattr(_emb, "upsert_points", _spy_upsert)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert len(seen_chunk_input) == 1
+        assert seen_chunk_input[0] == page_texts
+        assert len(captured_points) > 0
+
+    def test_text_point_payload_shape(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, mock_embedder_model, mock_qdrant_upsert
+    ):
+        from app.services.embedder import embedder as _emb
+
+        page_texts = {1: "Single page with text content for embedding."}
+        parse_with_text = ParseResult(
+            page_count=1, markdown="# fake", images=[], page_texts=page_texts
+        )
+        monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: parse_with_text)
+
+        captured_points: list = []
+
+        def _spy_upsert(points):
+            captured_points.extend(points)
+
+        monkeypatch.setattr(_emb, "upsert_points", _spy_upsert)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        text_points = [p for p in captured_points if p[2]["type"] == "text"]
+        assert len(text_points) >= 1
+        _pid, _vec, payload = text_points[0]
+        assert payload["user_id"] == str(doc.user_id)
+        assert payload["doc_id"] == str(doc.id)
+        assert payload["type"] == "text"
+        assert payload["content"] == "Single page with text content for embedding."
+        assert payload["page_number"] == 1
+        assert payload["image_url"] is None
+
+    def test_caption_point_payload_shape(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path, mock_embedder_model, mock_qdrant_upsert
+    ):
+        from app.services.embedder import embedder as _emb
+
+        page_texts = {1: "Page with diagram.", 2: "Page two."}
+        extracted = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        parse_with_text = ParseResult(
+            page_count=2, markdown="# fake", images=[extracted], page_texts=page_texts
+        )
+        monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: parse_with_text)
+
+        monkeypatch.setattr(tasks.image_captioner, "caption", lambda _p: "Router wiring diagram")
+
+        captured_points: list = []
+
+        def _spy_upsert(points):
+            captured_points.extend(points)
+
+        monkeypatch.setattr(_emb, "upsert_points", _spy_upsert)
+
+        from app.services.minio_service import minio_service as _minio
+
+        def _fake_presigned(bucket, path, expires=900):
+            return f"http://minio.test/{bucket}/{path}?expires={expires}"
+
+        monkeypatch.setattr(_minio, "get_presigned_url", _fake_presigned)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        caption_points = [p for p in captured_points if p[2]["type"] == "image_caption"]
+        assert len(caption_points) == 1
+        _pid, _vec, payload = caption_points[0]
+        assert payload["user_id"] == str(doc.user_id)
+        assert payload["doc_id"] == str(doc.id)
+        assert payload["type"] == "image_caption"
+        assert payload["content"] == "Router wiring diagram"
+        assert payload["page_number"] == 1
+        expected_path = f"images/{doc.user_id}/{doc.id}/page_1_img_0.png"
+        assert payload["image_url"] == f"http://minio.test/manual-images/{expected_path}?expires=900"
+
+    def test_embedding_input_is_augmented_with_captions(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path, mock_embedder_model, mock_qdrant_upsert
+    ):
+        from app.services.embedder import embedder as _emb
+
+        page_texts = {1: "Original chunk text for the diagram page here."}
+        extracted = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        parse_with_text = ParseResult(
+            page_count=1, markdown="# fake", images=[extracted], page_texts=page_texts
+        )
+        monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: parse_with_text)
+
+        monkeypatch.setattr(tasks.image_captioner, "caption", lambda _p: "A test diagram caption")
+
+        embed_calls: list[list[str]] = []
+        original_embed_texts = _emb.embed_texts
+
+        def _spy_embed_texts(texts, *, prefix=None):
+            embed_calls.append(list(texts))
+            return original_embed_texts(texts, prefix=prefix) if prefix else original_embed_texts(texts)
+
+        monkeypatch.setattr(_emb, "embed_texts", _spy_embed_texts)
+
+        captured_points: list = []
+
+        def _spy_upsert(points):
+            captured_points.extend(points)
+
+        monkeypatch.setattr(_emb, "upsert_points", _spy_upsert)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert len(embed_calls) >= 1
+        text_input = embed_calls[0]
+        augmented_text = text_input[0]
+        assert "[Figure: A test diagram caption]" in augmented_text
+        assert "Original chunk text for the diagram page here." in augmented_text
+
+        text_points = [p for p in captured_points if p[2]["type"] == "text"]
+        assert len(text_points) >= 1
+        text_payload = text_points[0][2]
+        assert text_payload["content"] == "Original chunk text for the diagram page here."
+
+    def test_completes_when_chunks_and_captions_present(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path, mock_embedder_model, mock_qdrant_upsert
+    ):
+        page_texts = {1: "Content for embedding here on page one."}
+        extracted = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        parse_with_text = ParseResult(
+            page_count=1, markdown="# fake", images=[extracted], page_texts=page_texts
+        )
+        monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: parse_with_text)
+
+        monkeypatch.setattr(tasks.image_captioner, "caption", lambda _p: "Figure caption")
+
+        doc = make_document()
+        result = process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert result["status"] == "completed"
+        sync_db_session.expire_all()
+        refreshed = sync_db_session.get(Document, doc.id)
+        assert refreshed.status == "completed"
+
+    def test_skips_captions_with_empty_text(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path, mock_embedder_model, mock_qdrant_upsert
+    ):
+        from app.services.embedder import embedder as _emb
+
+        page_texts = {1: "Page with no real caption."}
+        extracted = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        parse_with_text = ParseResult(
+            page_count=1, markdown="# fake", images=[extracted], page_texts=page_texts
+        )
+        monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: parse_with_text)
+
+        monkeypatch.setattr(tasks.image_captioner, "caption", lambda _p: "")
+
+        captured_points: list = []
+
+        def _spy_upsert(points):
+            captured_points.extend(points)
+
+        monkeypatch.setattr(_emb, "upsert_points", _spy_upsert)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        caption_points = [p for p in captured_points if p[2]["type"] == "image_caption"]
+        assert caption_points == []
+
+
 def _make_s3_error() -> S3Error:
     return S3Error(
         response=MagicMock(),
@@ -461,7 +665,7 @@ class TestAutoretry:
         def _raise_s3(*_args, **_kwargs):
             raise _make_s3_error()
 
-        monkeypatch.setattr(tasks.time, "sleep", _raise_s3)
+        monkeypatch.setattr(tasks, "_download_pdf_to_temp", _raise_s3)
 
         doc = make_document()
         with pytest.raises(Exception):
@@ -479,7 +683,7 @@ class TestAutoretry:
         def _raise_s3(*_args, **_kwargs):
             raise _make_s3_error()
 
-        monkeypatch.setattr(tasks.time, "sleep", _raise_s3)
+        monkeypatch.setattr(tasks, "_download_pdf_to_temp", _raise_s3)
 
         original_retry = process_pdf.retry
         retry_attempts = {"n": 0}
