@@ -23,9 +23,11 @@ async def lifespan(app: FastAPI):
     await redis_client.connect()
     minio_service.connect()
     langfuse_monitor.connect()
+    embedder.connect()
     try:
         yield
     finally:
+        embedder.disconnect()
         langfuse_monitor.disconnect()
         minio_service.disconnect()
         await redis_client.disconnect()

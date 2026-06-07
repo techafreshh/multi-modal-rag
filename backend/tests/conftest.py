@@ -340,6 +340,105 @@ def mock_qdrant_upsert(monkeypatch):
     embedder_module.embedder._model = saved_model
 
 
+@pytest_asyncio.fixture
+async def mock_qdrant_client(monkeypatch, qdrant_client):
+    from app.services import retriever as retriever_module
+
+    monkeypatch.setattr(retriever_module, "qdrant_client", qdrant_client)
+    yield qdrant_client
+
+
+@pytest.fixture
+def mock_embedder_query(monkeypatch):
+    from app.services import embedder as embedder_module
+    from app.services.embedder import EMBEDDING_DIM
+
+    def _fake_embed(texts, prefix=""):
+        return [[0.01] * EMBEDDING_DIM for _ in texts]
+
+    monkeypatch.setattr(embedder_module.embedder, "embed_texts", _fake_embed)
+    yield embedder_module.embedder
+
+
+@pytest_asyncio.fixture
+async def seeded_user_points(qdrant_client, monkeypatch):
+    from app.services.embedder import EMBEDDING_DIM
+    from app.services import retriever as retriever_module
+
+    monkeypatch.setattr(retriever_module, "qdrant_client", qdrant_client)
+
+    user_id = uuid.uuid4()
+    other_user_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    other_doc_id = uuid.uuid4()
+    client = qdrant_client.get_client()
+
+    vectors = [[float(i + j) / (EMBEDDING_DIM * 10) for i in range(EMBEDDING_DIM)] for j in range(5)]
+
+    points = [
+        {
+            "id": uuid.uuid4().hex,
+            "vector": vectors[0],
+            "payload": {"user_id": str(user_id), "doc_id": str(doc_id), "type": "text", "content": "first aid instruction", "page_number": 1, "image_url": None},
+        },
+        {
+            "id": uuid.uuid4().hex,
+            "vector": vectors[1],
+            "payload": {"user_id": str(user_id), "doc_id": str(doc_id), "type": "text", "content": "assembly guide step two", "page_number": 2, "image_url": None},
+        },
+        {
+            "id": uuid.uuid4().hex,
+            "vector": vectors[2],
+            "payload": {"user_id": str(user_id), "doc_id": str(doc_id), "type": "image_caption", "content": "Figure showing the wiring diagram", "page_number": 3, "image_url": "http://minio/images/presigned.jpg"},
+        },
+        {
+            "id": uuid.uuid4().hex,
+            "vector": vectors[3],
+            "payload": {"user_id": str(other_user_id), "doc_id": str(other_doc_id), "type": "text", "content": "other user manual page", "page_number": 1, "image_url": None},
+        },
+        {
+            "id": uuid.uuid4().hex,
+            "vector": vectors[4],
+            "payload": {"user_id": str(other_user_id), "doc_id": str(other_doc_id), "type": "image_caption", "content": "other user diagram", "page_number": 2, "image_url": "http://minio/images/other.jpg"},
+        },
+    ]
+
+    from qdrant_client.http import models as qmodels
+
+    structs = [
+        qmodels.PointStruct(id=p["id"], vector=p["vector"], payload=p["payload"])
+        for p in points
+    ]
+    await client.upsert(collection_name="manual_chunks", points=structs, wait=True)
+
+    yield user_id, other_user_id, {"user_points": 3, "other_points": 2, "doc_id": doc_id, "other_doc_id": other_doc_id}
+
+    await client.delete(
+        collection_name="manual_chunks",
+        points_selector=qmodels.Filter(
+            must=[
+                qmodels.FieldCondition(
+                    key="doc_id",
+                    match=qmodels.MatchValue(value=str(doc_id)),
+                )
+            ]
+        ),
+        wait=True,
+    )
+    await client.delete(
+        collection_name="manual_chunks",
+        points_selector=qmodels.Filter(
+            must=[
+                qmodels.FieldCondition(
+                    key="doc_id",
+                    match=qmodels.MatchValue(value=str(other_doc_id)),
+                )
+            ]
+        ),
+        wait=True,
+    )
+
+
 @pytest.fixture
 def tiny_chapter_markdown() -> dict[int, str]:
     return {
