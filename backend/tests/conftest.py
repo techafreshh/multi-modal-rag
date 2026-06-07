@@ -1,3 +1,4 @@
+import base64
 import uuid
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -15,6 +16,59 @@ from app.services.qdrant_setup import QdrantClientWrapper
 from app.services.redis_client import RedisClient
 
 TEST_NEXTAUTH_SECRET = "test-secret-key-for-jwt-signing"
+
+_TINY_PNG_BASE64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAA"
+    "DUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg=="
+)
+
+
+@pytest.fixture
+def tiny_png_bytes() -> bytes:
+    return base64.b64decode(_TINY_PNG_BASE64)
+
+
+@pytest.fixture
+def tmp_image_path(tmp_path: Path, tiny_png_bytes: bytes) -> Path:
+    target = tmp_path / "img.png"
+    target.write_bytes(tiny_png_bytes)
+    return target
+
+
+@pytest.fixture
+def mock_image_captioner(monkeypatch):
+    from app.services.image_captioner import image_captioner as _svc
+
+    def _fake_caption(image_path):
+        path = Path(image_path)
+        return f"caption for {path.name}"
+
+    monkeypatch.setattr(_svc, "caption", _fake_caption)
+    yield _svc
+
+
+@pytest.fixture
+def mock_httpx_post(monkeypatch):
+    from app.services import image_captioner as captioner_module
+
+    calls: list[dict] = []
+    responses: list[MagicMock | Exception] = []
+
+    def _fake_post(self, url, json=None, headers=None, **kwargs):
+        calls.append({"url": url, "json": json, "headers": headers})
+        if not responses:
+            raise RuntimeError("mock_httpx_post: no response queued")
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(captioner_module.httpx.Client, "post", _fake_post)
+
+    def _queue(response):
+        responses.append(response)
+
+    return {"queue": _queue, "calls": calls, "responses": responses}
 
 
 @pytest.fixture

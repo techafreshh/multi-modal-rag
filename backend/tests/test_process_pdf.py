@@ -5,8 +5,9 @@ from unittest.mock import MagicMock
 import pytest
 from minio.error import S3Error
 
-from app.db.models import Document, User
-from app.services.docling_parser import ParseResult
+from app.db.models import Document, Image, User
+from app.services.docling_parser import ExtractedImage, ParseResult
+from app.services.image_captioner import ImageCaptionerError
 from app.workers import tasks
 from app.workers.tasks import process_pdf
 
@@ -43,6 +44,11 @@ def _mock_minio_and_parser(monkeypatch, tmp_path):
         return fake_result
 
     monkeypatch.setattr(tasks.docling_parser, "parse", _fake_parse)
+
+    def _fake_caption(image_path):
+        return f"caption for {Path(image_path).name}"
+
+    monkeypatch.setattr(tasks.image_captioner, "caption", _fake_caption)
 
     yield
 
@@ -125,7 +131,7 @@ class TestStateTransitions:
         assert steps[:5] == [
             "parsing",
             "parsing_pdf",
-            "captioning",
+            "captioning_images",
             "embedding",
             "completed",
         ]
@@ -282,6 +288,158 @@ class TestParsingPdf:
         sync_db_session.expire_all()
         refreshed = sync_db_session.get(Document, doc.id)
         assert refreshed.status == "failed"
+
+
+def _make_extracted_image(tmp_path: Path, page_number: int = 1, image_index: int = 0) -> ExtractedImage:
+    img_path = tmp_path / f"page_{page_number}_{image_index}.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\nfake image bytes")
+    return ExtractedImage(
+        page_number=page_number,
+        image_index=image_index,
+        local_path=str(img_path),
+        width=10,
+        height=10,
+    )
+
+
+def _patch_parse_with_images(monkeypatch, images: list[ExtractedImage]) -> None:
+    result = ParseResult(page_count=2, markdown="# fake", images=images)
+    monkeypatch.setattr(tasks.docling_parser, "parse", lambda _pdf_path: result)
+
+
+class TestCaptioningPdf:
+    def test_uploads_image_to_minio(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path
+    ):
+        from app.services.minio_service import minio_service as _svc
+
+        extracted = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        _patch_parse_with_images(monkeypatch, [extracted])
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert _svc._client.put_object.called
+        call_kwargs = _svc._client.put_object.call_args.kwargs
+        assert call_kwargs["bucket_name"] == "manual-images"
+        expected_path = f"images/{doc.user_id}/{doc.id}/page_1_img_0.png"
+        assert call_kwargs["object_name"] == expected_path
+        assert call_kwargs["length"] == len(Path(extracted.local_path).read_bytes())
+
+    def test_inserts_image_row(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path
+    ):
+        extracted = _make_extracted_image(tmp_path, page_number=2, image_index=1)
+        _patch_parse_with_images(monkeypatch, [extracted])
+
+        captured_caption = "ROUTER WIRING DIAGRAM"
+        monkeypatch.setattr(
+            tasks.image_captioner, "caption", lambda _path: captured_caption
+        )
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        sync_db_session.expire_all()
+        rows = sync_db_session.query(Image).filter_by(doc_id=doc.id).all()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.user_id == doc.user_id
+        assert row.doc_id == doc.id
+        assert row.caption == captured_caption
+        assert row.minio_path == f"images/{doc.user_id}/{doc.id}/page_2_img_1.png"
+        assert row.page_number == 2
+
+    def test_inserts_multiple_image_rows(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path
+    ):
+        img1 = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        img2 = _make_extracted_image(tmp_path, page_number=2, image_index=1)
+        _patch_parse_with_images(monkeypatch, [img1, img2])
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        sync_db_session.expire_all()
+        rows = sync_db_session.query(Image).filter_by(doc_id=doc.id).order_by(Image.page_number).all()
+        assert len(rows) == 2
+        assert rows[0].page_number == 1
+        assert rows[1].page_number == 2
+        refreshed = sync_db_session.get(Document, doc.id)
+        assert refreshed.status == "completed"
+
+    def test_marks_failed_on_captioner_error(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path, langfuse_monitor
+    ):
+        _mon, mock_client = langfuse_monitor
+        extracted = _make_extracted_image(tmp_path)
+        _patch_parse_with_images(monkeypatch, [extracted])
+
+        def _raise_captioner(_path):
+            raise ImageCaptionerError("boom")
+
+        monkeypatch.setattr(tasks.image_captioner, "caption", _raise_captioner)
+
+        doc = make_document()
+        with pytest.raises(ImageCaptionerError, match="boom"):
+            process_pdf.apply(args=[str(doc.id)]).get()
+
+        sync_db_session.expire_all()
+        refreshed = sync_db_session.get(Document, doc.id)
+        assert refreshed.status == "failed"
+
+        mock_client.create_event.assert_called_once()
+        kwargs = mock_client.create_event.call_args.kwargs
+        assert kwargs["name"] == "process_pdf_error"
+        assert kwargs["metadata"]["exception_type"] == "ImageCaptionerError"
+
+    def test_reports_captioned_progress(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, tmp_path
+    ):
+        img1 = _make_extracted_image(tmp_path, page_number=1, image_index=0)
+        img2 = _make_extracted_image(tmp_path, page_number=1, image_index=1)
+        _patch_parse_with_images(monkeypatch, [img1, img2])
+
+        calls: list[tuple] = []
+
+        def _record(*args, **kwargs):
+            calls.append((kwargs.get("state"), kwargs.get("meta")))
+
+        monkeypatch.setattr(process_pdf, "update_state", _record)
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        captioning_metas = [
+            meta for _, meta in calls
+            if meta and meta.get("step") == "captioning_images"
+        ]
+        assert any(
+            m.get("captioned") == 1 and m.get("image_count") == 2
+            for m in captioning_metas
+        )
+        assert any(
+            m.get("captioned") == 2 and m.get("image_count") == 2
+            for m in captioning_metas
+        )
+
+    def test_no_images_skips_captioning_loop(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+    ):
+        _patch_parse_with_images(monkeypatch, [])
+
+        def _fail_caption(_path):
+            raise AssertionError("caption should not be called when no images")
+
+        monkeypatch.setattr(tasks.image_captioner, "caption", _fail_caption)
+
+        doc = make_document()
+        result = process_pdf.apply(args=[str(doc.id)]).get()
+
+        assert result["status"] == "completed"
+        sync_db_session.expire_all()
+        rows = sync_db_session.query(Image).filter_by(doc_id=doc.id).all()
+        assert rows == []
 
 
 def _make_s3_error() -> S3Error:
