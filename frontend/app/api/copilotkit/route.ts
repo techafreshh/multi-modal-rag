@@ -1,23 +1,13 @@
-import { NextRequest } from "next/server";
+import { createCopilotEndpointSingleRoute } from "@copilotkitnext/runtime";
+import { getCopilotRuntime } from "@/lib/copilotkit/runtime";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-export async function POST(req: NextRequest) {
-  return new Response(
-    JSON.stringify({
-      status: "stub",
-      message: "CopilotKit runtime proxy not yet implemented. Lands in STORY-18.",
-    }),
-    {
-      status: 501,
-      headers: { "content-type": "application/json" },
-    }
-  );
-}
+const hono = createCopilotEndpointSingleRoute({
+  runtime: getCopilotRuntime().instance,
+  basePath: "/api/copilotkit",
+});
 
-export async function GET() {
-  return new Response(
-    JSON.stringify({ status: "ok", endpoint: "copilotkit", version: "stub" }),
-    { status: 200, headers: { "content-type": "application/json" } }
-  );
-}
+export const GET = hono.fetch.bind(hono);
+export const POST = hono.fetch.bind(hono);
