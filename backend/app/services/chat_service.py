@@ -1,5 +1,8 @@
+import asyncio
 import json
 import logging
+import re
+import time
 import uuid
 from collections.abc import AsyncGenerator
 
@@ -9,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import ChatMessage
+from app.services.langfuse_monitor import langfuse_monitor
 from app.services.retriever import RetrievalResult, retriever
 from app.services.redis_client import redis_client
 
@@ -20,6 +24,9 @@ SYSTEM_PROMPT = (
     "If the answer is not in the context, say so."
 )
 MAX_CONTEXT_CHARS = 16000
+STREAM_MAX_RETRIES = 3
+STREAM_INITIAL_BACKOFF = 1.0
+STREAM_BACKOFF_FACTOR = 2.0
 
 
 class ChatServiceError(Exception):
@@ -44,7 +51,16 @@ class ChatService:
     async def retrieve_context(
         self, query: str, user_id: uuid.UUID
     ) -> list[RetrievalResult]:
-        return await retriever.search(query, user_id)
+        start = time.monotonic()
+        results = await retriever.search(query, user_id)
+        elapsed = time.monotonic() - start
+        langfuse_monitor.trace_retrieval(
+            query=query,
+            user_id=str(user_id),
+            result_count=len(results),
+            latency_ms=elapsed * 1000,
+        )
+        return results
 
     def assemble_context(
         self, results: list[RetrievalResult]
@@ -85,6 +101,41 @@ class ChatService:
 
         return context_text, sources
 
+    async def _stream_sse(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict,
+        headers: dict,
+    ) -> AsyncGenerator[str, None]:
+        async with client.stream(
+            "POST",
+            url,
+            json=payload,
+            headers=headers,
+        ) as response:
+            if response.status_code != 200:
+                error_text = await response.aread()
+                raise ChatServiceError(
+                    f"OpenRouter error {response.status_code}: {error_text[:200]}",
+                    status_code=502,
+                )
+            async for line in response.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data_str = line[6:]
+                if data_str.strip() == "[DONE]":
+                    break
+                try:
+                    data = json.loads(data_str)
+                    choices = data.get("choices", [])
+                    if choices and "delta" in choices[0]:
+                        delta = choices[0]["delta"].get("content", "")
+                        if delta:
+                            yield delta
+                except json.JSONDecodeError:
+                    continue
+
     async def stream_llm_response(
         self,
         query: str,
@@ -116,46 +167,84 @@ class ChatService:
             "Authorization": f"Bearer {settings.openrouter_api_key}",
             "Content-Type": "application/json",
         }
+        url = f"{settings.openrouter_base_url}/chat/completions"
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=10.0)
-        ) as client:
-            try:
-                async with client.stream(
-                    "POST",
-                    f"{settings.openrouter_base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                ) as response:
-                    if response.status_code != 200:
-                        error_text = await response.aread()
-                        raise ChatServiceError(
-                            f"OpenRouter error {response.status_code}: {error_text[:200]}",
-                            status_code=502,
+        start_time = time.monotonic()
+        gen_error: str | None = None
+        last_exc: Exception | None = None
+        _is_transient_status = lambda code: code in (408, 429) or 500 <= code <= 599
+        try:
+            for attempt in range(1, STREAM_MAX_RETRIES + 1):
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(60.0, connect=10.0)
+                ) as client:
+                    try:
+                        async for delta in self._stream_sse(client, url, payload, headers):
+                            yield delta
+                        return
+                    except ChatServiceError as exc:
+                        if exc.status_code == 502 and attempt < STREAM_MAX_RETRIES:
+                            msg = str(exc.message)
+                            m = re.search(r"OpenRouter error (\d+):", msg)
+                            if m:
+                                http_code = int(m.group(1))
+                                if _is_transient_status(http_code):
+                                    last_exc = exc
+                                    logger.warning(
+                                        "OpenRouter transient error on attempt %d/%d (status=%d): %s",
+                                        attempt,
+                                        STREAM_MAX_RETRIES,
+                                        http_code,
+                                        msg[:100],
+                                    )
+                                    if attempt < STREAM_MAX_RETRIES:
+                                        await asyncio.sleep(
+                                            STREAM_INITIAL_BACKOFF * (STREAM_BACKOFF_FACTOR ** (attempt - 1))
+                                        )
+                                    continue
+                        raise
+                    except httpx.TimeoutException as exc:
+                        last_exc = exc
+                        logger.warning(
+                            "OpenRouter timeout on attempt %d/%d: %s",
+                            attempt,
+                            STREAM_MAX_RETRIES,
+                            exc,
                         )
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data: "):
-                            continue
-                        data_str = line[6:]
-                        if data_str.strip() == "[DONE]":
-                            break
-                        try:
-                            data = json.loads(data_str)
-                            choices = data.get("choices", [])
-                            if choices and "delta" in choices[0]:
-                                delta = choices[0]["delta"].get("content", "")
-                                if delta:
-                                    yield delta
-                        except json.JSONDecodeError:
-                            continue
-            except httpx.TimeoutException:
-                raise ChatServiceError(
-                    "OpenRouter request timed out", status_code=502
-                )
-            except httpx.TransportError as exc:
-                raise ChatServiceError(
-                    f"OpenRouter transport error: {exc}", status_code=502
-                )
+                        if attempt < STREAM_MAX_RETRIES:
+                            await asyncio.sleep(
+                                STREAM_INITIAL_BACKOFF * (STREAM_BACKOFF_FACTOR ** (attempt - 1))
+                            )
+                    except httpx.TransportError as exc:
+                        last_exc = exc
+                        logger.warning(
+                            "OpenRouter transport error on attempt %d/%d: %s",
+                            attempt,
+                            STREAM_MAX_RETRIES,
+                            exc,
+                        )
+                        if attempt < STREAM_MAX_RETRIES:
+                            await asyncio.sleep(
+                                STREAM_INITIAL_BACKOFF * (STREAM_BACKOFF_FACTOR ** (attempt - 1))
+                            )
+            raise ChatServiceError(
+                f"OpenRouter streaming failed after {STREAM_MAX_RETRIES} attempts: {last_exc}",
+                status_code=502,
+            )
+        except ChatServiceError:
+            gen_error = "streaming_failed"
+            raise
+        except Exception:
+            gen_error = "unexpected_error"
+            raise
+        finally:
+            latency = (time.monotonic() - start_time) * 1000
+            langfuse_monitor.trace_generation(
+                user_id="unknown",
+                model=settings.openrouter_model_generation,
+                latency_ms=latency,
+                error=gen_error,
+            )
 
     async def persist_messages(
         self,

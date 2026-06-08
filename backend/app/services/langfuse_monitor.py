@@ -39,6 +39,57 @@ class LangfuseMonitor:
             return None
         return self._client
 
+    def trace_retrieval(
+        self,
+        query: str,
+        user_id: str,
+        result_count: int,
+        latency_ms: float,
+    ) -> None:
+        client = self._ensure_connected()
+        if client is None:
+            return
+        try:
+            client.generation(
+                name="retrieval",
+                input=query,
+                metadata={
+                    "user_id": user_id,
+                    "result_count": result_count,
+                    "latency_ms": latency_ms,
+                },
+            )
+        except Exception:
+            logger.warning("Langfuse retrieval trace failed", exc_info=True)
+
+    def trace_generation(
+        self,
+        user_id: str,
+        model: str,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        latency_ms: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        client = self._ensure_connected()
+        if client is None:
+            return
+        try:
+            client.generation(
+                name="chat",
+                model=model,
+                usage={
+                    "input": prompt_tokens,
+                    "output": completion_tokens,
+                } if prompt_tokens is not None or completion_tokens is not None else None,
+                metadata={
+                    "latency_ms": latency_ms,
+                } if latency_ms is not None else None,
+                error=error,
+            )
+        except Exception:
+            logger.warning("Langfuse generation trace failed", exc_info=True)
+
     def record_task_error(
         self,
         task_name: str,
