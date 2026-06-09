@@ -17,6 +17,7 @@ from app.services.embedder import embedder
 from app.services.image_captioner import image_captioner
 from app.services.langfuse_monitor import langfuse_monitor
 from app.services.minio_service import minio_service
+from app.services.redis_client import redis_client
 from celery_worker import app
 
 logger = get_task_logger(__name__)
@@ -198,6 +199,10 @@ def process_pdf(self, document_id: str) -> dict:
 
             doc.status = "completed"
             session.commit()
+            try:
+                redis_client.set_sync(f"chat_enabled:{doc.user_id}", "1", ex=86400)
+            except Exception as exc:
+                logger.warning("Failed to set chat_enabled for user %s: %s", doc.user_id, exc)
     except (S3Error, ConnectionError, OSError) as exc:
         self.update_state(
             state="RETRY",
@@ -210,6 +215,10 @@ def process_pdf(self, document_id: str) -> dict:
             if failed_doc is not None:
                 failed_doc.status = "failed"
                 session.commit()
+                try:
+                    redis_client.delete_sync(f"chat_enabled:{failed_doc.user_id}")
+                except Exception as redis_exc:
+                    logger.warning("Failed to clear chat_enabled for user %s: %s", failed_doc.user_id, redis_exc)
         langfuse_monitor.record_task_error(
             "process_pdf",
             document_id,

@@ -47,6 +47,7 @@ class Document(Base):
         String(32), nullable=False, default="queued"
     )
     minio_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

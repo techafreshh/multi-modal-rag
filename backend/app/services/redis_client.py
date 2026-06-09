@@ -1,3 +1,4 @@
+import redis as sync_redis
 import redis.asyncio as aioredis
 
 from app.config import settings
@@ -8,6 +9,7 @@ class RedisClient:
         self._pool: aioredis.ConnectionPool | None = None
         self._client: aioredis.Redis | None = None
         self._ready: bool = False
+        self._sync_client: sync_redis.Redis | None = None
 
     async def connect(self) -> None:
         self._pool = aioredis.ConnectionPool.from_url(
@@ -63,6 +65,24 @@ class RedisClient:
     async def ttl(self, key: str) -> int:
         client = self._ensure_connected()
         return await client.ttl(key)
+
+    def _ensure_sync_connected(self) -> sync_redis.Redis:
+        if self._sync_client is None:
+            self._sync_client = sync_redis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+            )
+        return self._sync_client
+
+    def set_sync(self, key: str, value: str, ex: int | None = None) -> bool:
+        client = self._ensure_sync_connected()
+        result = client.set(key, value, ex=ex)
+        return bool(result)
+
+    def delete_sync(self, key: str) -> bool:
+        client = self._ensure_sync_connected()
+        result = client.delete(key)
+        return bool(result)
 
 
 redis_client = RedisClient()

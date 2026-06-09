@@ -704,3 +704,41 @@ class TestAutoretry:
             process_pdf.apply(args=[str(doc.id)]).get()
 
         assert retry_attempts["n"] == 3
+
+
+class TestChatEnabledFlag:
+    async def test_sets_chat_enabled_on_happy_path(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, mock_redis_sync
+    ):
+        doc = make_document(status="queued")
+        monkeypatch.setattr(tasks.redis_client, "set_sync", mock_redis_sync.set)
+        process_pdf.apply(args=[str(doc.id)]).get()
+        mock_redis_sync.set.assert_called_once()
+        call_args = mock_redis_sync.set.call_args
+        assert call_args[0][0] == f"chat_enabled:{doc.user_id}"
+        assert call_args[0][1] == "1"
+        assert call_args[1]["ex"] == 86400
+
+    async def test_clears_chat_enabled_on_permanent_failure(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch, mock_redis_sync
+    ):
+        doc = make_document(status="queued")
+        monkeypatch.setattr(tasks.redis_client, "delete_sync", mock_redis_sync.delete)
+        def _fail_chunk(*args, **kwargs):
+            raise RuntimeError("permanent failure")
+        monkeypatch.setattr(tasks.embedder, "chunk_markdown", _fail_chunk)
+        with pytest.raises(RuntimeError, match="permanent failure"):
+            process_pdf.apply(args=[str(doc.id)]).get()
+        mock_redis_sync.delete.assert_called_once()
+        call_args = mock_redis_sync.delete.call_args
+        assert call_args[0][0] == f"chat_enabled:{doc.user_id}"
+
+    async def test_redis_outage_does_not_fail_task(
+        self, celery_app, patched_engine, make_document, sync_db_session, monkeypatch
+    ):
+        doc = make_document(status="queued")
+        def _raise(*args, **kwargs):
+            raise ConnectionError("redis down")
+        monkeypatch.setattr(tasks.redis_client, "set_sync", _raise)
+        result = process_pdf.apply(args=[str(doc.id)]).get()
+        assert result["status"] == "completed"
