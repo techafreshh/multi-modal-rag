@@ -106,6 +106,7 @@ class UploadService:
             from app.workers.tasks import process_pdf
 
             async_result = process_pdf.delay(str(document_id))
+            document.task_id = async_result.id
         except Exception as exc:
             logger.exception("Celery enqueue failed for document %s", document_id)
             document.status = "failed"

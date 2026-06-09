@@ -13,6 +13,12 @@ from app.db.models import Document, User
 from app.routers import upload
 from app.services.pdf_validator import PdfValidationError, PdfValidationResult
 from app.services.redis_client import RedisClient
+from app.services.upload_status_service import (
+    UploadStatusError,
+    UploadStatusResult,
+    UploadSummary,
+    upload_status_service,
+)
 
 from .conftest import TEST_NEXTAUTH_SECRET
 
@@ -371,3 +377,220 @@ class TestUploadMinioFailure:
             )
         assert response.status_code == 500
         assert "Failed to store upload" in response.json()["detail"]
+
+
+class TestUploadStatus:
+    async def test_200_with_progress(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        user = User(github_id="u1", email="u1@e.com", name="User1")
+        db_session.add(user)
+        await db_session.flush()
+        doc = Document(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            filename="test.pdf",
+            page_count=1,
+            status="parsing",
+            minio_path="temp/u1/doc/test.pdf",
+            task_id="task-123",
+        )
+        db_session.add(doc)
+        await db_session.flush()
+        result = UploadStatusResult(
+            document_id=doc.id,
+            task_id="task-123",
+            filename="test.pdf",
+            status="parsing",
+            progress=None,
+            error=None,
+            created_at=doc.created_at,
+        )
+        async def mock_get_status(*, document_id, user_id, session):
+            return result
+        monkeypatch.setattr(upload_status_service, "get_status", mock_get_status)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                f"/upload/status/{doc.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "parsing"
+        assert data["document_id"] == str(doc.id)
+
+    async def test_404_when_document_not_found(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        async def mock_get_status(*, document_id, user_id, session):
+            raise UploadStatusError("Document not found", 404)
+        monkeypatch.setattr(upload_status_service, "get_status", mock_get_status)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                f"/upload/status/{uuid.uuid4()}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 404
+        assert "not found" in response.json()["detail"].lower()
+
+    async def test_403_when_document_owned_by_other_user(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token(github_id="other")
+        async def mock_get_status(*, document_id, user_id, session):
+            raise UploadStatusError("Not authorized", 403)
+        monkeypatch.setattr(upload_status_service, "get_status", mock_get_status)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                f"/upload/status/{uuid.uuid4()}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 403
+
+    async def test_401_no_token(self, db_session: AsyncSession):
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/upload/status/{uuid.uuid4()}")
+        assert response.status_code in (401, 422)
+
+    async def test_400_bad_uuid(self, db_session: AsyncSession, make_test_token):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                "/upload/status/not-a-uuid",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 422  # FastAPI validation error
+
+    async def test_task_id_null_graceful(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        user = User(github_id="u2", email="u2@e.com", name="User2")
+        db_session.add(user)
+        await db_session.flush()
+        doc = Document(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            filename="old.pdf",
+            page_count=1,
+            status="completed",
+            minio_path="temp/u2/doc/old.pdf",
+            task_id=None,
+        )
+        db_session.add(doc)
+        await db_session.flush()
+        result = UploadStatusResult(
+            document_id=doc.id,
+            task_id=None,
+            filename="old.pdf",
+            status="completed",
+            progress=None,
+            error=None,
+            created_at=doc.created_at,
+        )
+        async def mock_get_status(*, document_id, user_id, session):
+            return result
+        monkeypatch.setattr(upload_status_service, "get_status", mock_get_status)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                f"/upload/status/{doc.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "completed"
+        assert data["task_id"] is None
+
+
+class TestUploadSummary:
+    async def test_200_empty_user(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        summary = UploadSummary(chat_enabled=False, latest_document_id=None, latest_status=None, latest_filename=None)
+        async def mock_get_summary(*, user_id, session):
+            return summary
+        monkeypatch.setattr(upload_status_service, "get_summary", mock_get_summary)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                "/upload/summary",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["chat_enabled"] is False
+        assert data["latest_document_id"] is None
+
+    async def test_200_with_completed_doc(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        summary = UploadSummary(chat_enabled=True, latest_document_id="some-id", latest_status="completed", latest_filename="manual.pdf")
+        async def mock_get_summary(*, user_id, session):
+            return summary
+        monkeypatch.setattr(upload_status_service, "get_summary", mock_get_summary)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                "/upload/summary",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["chat_enabled"] is True
+        assert data["latest_status"] == "completed"
+
+    async def test_200_with_failed_doc(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        summary = UploadSummary(chat_enabled=False, latest_document_id="some-id", latest_status="failed", latest_filename="bad.pdf")
+        async def mock_get_summary(*, user_id, session):
+            return summary
+        monkeypatch.setattr(upload_status_service, "get_summary", mock_get_summary)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                "/upload/summary",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["latest_status"] == "failed"
+
+    async def test_200_with_in_progress_doc(self, db_session: AsyncSession, make_test_token, monkeypatch):
+        settings.nextauth_secret = TEST_NEXTAUTH_SECRET
+        token = make_test_token()
+        summary = UploadSummary(chat_enabled=False, latest_document_id="some-id", latest_status="parsing", latest_filename="in.pdf")
+        async def mock_get_summary(*, user_id, session):
+            return summary
+        monkeypatch.setattr(upload_status_service, "get_summary", mock_get_summary)
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(
+                "/upload/summary",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["latest_status"] == "parsing"
+
+    async def test_401_no_token(self, db_session: AsyncSession):
+        app = _create_test_app(db_session)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/upload/summary")
+        assert response.status_code in (401, 422)

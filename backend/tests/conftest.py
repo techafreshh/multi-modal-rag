@@ -466,3 +466,38 @@ def tiny_extracted_image(tmp_path: Path, tiny_png_bytes: bytes) -> ExtractedImag
         width=1,
         height=1,
     )
+
+@pytest.fixture
+def mock_celery_result_backend(monkeypatch):
+    from celery_worker import app as celery_app
+    from unittest.mock import MagicMock
+
+    results = {}
+
+    def mock_async_result(task_id):
+        mock = MagicMock()
+        mock.status = results.get(task_id, {}).get("status", "PENDING")
+        mock.info = results.get(task_id, {}).get("info", None)
+        return mock
+
+    monkeypatch.setattr(celery_app, "AsyncResult", mock_async_result)
+    yield results
+
+@pytest.fixture
+def mock_redis_sync(monkeypatch):
+    from app.services import redis_client as redis_module
+    from unittest.mock import MagicMock
+
+    mock_sync_client = MagicMock()
+    mock_sync_client.set.return_value = True
+    mock_sync_client.delete.return_value = True
+
+    def mock_set_sync(key, value, ex=None):
+        return mock_sync_client.set(key, value, ex=ex)
+
+    def mock_delete_sync(key):
+        return mock_sync_client.delete(key)
+
+    monkeypatch.setattr(redis_module.redis_client, "set_sync", mock_set_sync)
+    monkeypatch.setattr(redis_module.redis_client, "delete_sync", mock_delete_sync)
+    yield mock_sync_client
