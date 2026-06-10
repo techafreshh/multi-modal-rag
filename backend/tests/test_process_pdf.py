@@ -742,3 +742,58 @@ class TestChatEnabledFlag:
         monkeypatch.setattr(tasks.redis_client, "set_sync", _raise)
         result = process_pdf.apply(args=[str(doc.id)]).get()
         assert result["status"] == "completed"
+
+
+class TestIngestionTracing:
+    def test_creates_ingestion_trace_on_success(
+        self, celery_app, patched_engine, make_document, sync_db_session, langfuse_monitor
+    ):
+        _mon, mock_client = langfuse_monitor
+
+        doc = make_document()
+        process_pdf.apply(args=[str(doc.id)]).get()
+
+        mock_client.trace.assert_called_once()
+        trace_call_kwargs = mock_client.trace.call_args.kwargs
+        assert trace_call_kwargs["name"] == "process_pdf"
+        assert trace_call_kwargs["user_id"] == str(doc.user_id)
+        assert trace_call_kwargs["metadata"]["document_id"] == str(doc.id)
+
+        mock_client.span.assert_called()
+        ingestion_calls = [
+            c for c in mock_client.span.call_args_list
+            if c.kwargs.get("name") == "ingestion"
+        ]
+        assert len(ingestion_calls) == 1
+        ingestion_kwargs = ingestion_calls[0].kwargs
+        assert ingestion_kwargs["metadata"]["document_id"] == str(doc.id)
+        assert ingestion_kwargs["metadata"]["status"] == "completed"
+
+    def test_records_error_on_failure(
+        self,
+        celery_app,
+        patched_engine,
+        make_document,
+        sync_db_session,
+        langfuse_monitor,
+        monkeypatch,
+    ):
+        _mon, mock_client = langfuse_monitor
+
+        def _fail_chunk(*args, **kwargs):
+            raise RuntimeError("permanent failure")
+
+        monkeypatch.setattr(tasks.embedder, "chunk_markdown", _fail_chunk)
+
+        doc = make_document()
+        with pytest.raises(RuntimeError, match="permanent failure"):
+            process_pdf.apply(args=[str(doc.id)]).get()
+
+        ingestion_calls = [
+            c for c in mock_client.span.call_args_list
+            if c.kwargs.get("name") == "ingestion"
+        ]
+        assert len(ingestion_calls) == 1
+        ingestion_kwargs = ingestion_calls[0].kwargs
+        assert ingestion_kwargs["metadata"]["status"] == "failed"
+        assert ingestion_kwargs["error"] is not None

@@ -48,12 +48,13 @@ class ChatService:
         return await redis_client.exists(f"chat_enabled:{user_id}")
 
     async def retrieve_context(
-        self, query: str, user_id: uuid.UUID
+        self, query: str, user_id: uuid.UUID, trace_id: str | None = None
     ) -> list[RetrievalResult]:
         start = time.monotonic()
         results = await retriever.search(query, user_id)
         elapsed = time.monotonic() - start
-        langfuse_monitor.trace_retrieval(
+        langfuse_monitor.trace_retrieval_span(
+            trace_id=trace_id,
             query=query,
             user_id=str(user_id),
             result_count=len(results),
@@ -141,6 +142,8 @@ class ChatService:
         query: str,
         context_text: str,
         image_results: list[RetrievalResult],
+        user_id: str | None = None,
+        trace_id: str | None = None,
     ) -> AsyncGenerator[str, None]:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -241,10 +244,11 @@ class ChatService:
         finally:
             latency = (time.monotonic() - start_time) * 1000
             langfuse_monitor.trace_generation(
-                user_id="unknown",
+                user_id=user_id or "unknown",
                 model=settings.openrouter_model_generation,
                 latency_ms=latency,
                 error=gen_error,
+                trace_id=trace_id,
             )
 
     async def persist_messages(

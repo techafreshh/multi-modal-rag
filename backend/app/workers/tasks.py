@@ -1,5 +1,6 @@
 import shutil
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -58,11 +59,23 @@ def _download_pdf_to_temp(bucket: str, object_path: str, dest_dir: Path) -> Path
 def process_pdf(self, document_id: str) -> dict:
     engine = _build_sync_engine()
     workdir: Path | None = None
+    task_start = time.monotonic()
+    trace_id: str | None = None
     try:
         with Session(engine) as session:
             doc = session.get(Document, uuid.UUID(document_id))
             if doc is None:
                 raise ValueError(f"Document {document_id} not found")
+
+            trace_id = langfuse_monitor.start_trace(
+                name="process_pdf",
+                user_id=str(doc.user_id),
+                metadata={
+                    "document_id": document_id,
+                    "filename": doc.filename,
+                    "page_count": doc.page_count,
+                },
+            )
 
             self.update_state(
                 state="PROGRESS",
@@ -203,6 +216,16 @@ def process_pdf(self, document_id: str) -> dict:
                 redis_client.set_sync(f"chat_enabled:{doc.user_id}", "1", ex=86400)
             except Exception as exc:
                 logger.warning("Failed to set chat_enabled for user %s: %s", doc.user_id, exc)
+
+            ingestion_latency = (time.monotonic() - task_start) * 1000
+            langfuse_monitor.trace_ingestion(
+                document_id=document_id,
+                user_id=str(doc.user_id),
+                chunks_embedded=len(pairs),
+                captions_embedded=len(image_rows),
+                latency_ms=ingestion_latency,
+                trace_id=trace_id,
+            )
     except (S3Error, ConnectionError, OSError) as exc:
         self.update_state(
             state="RETRY",
@@ -210,6 +233,16 @@ def process_pdf(self, document_id: str) -> dict:
         )
         raise
     except Exception as exc:
+        ingestion_latency = (time.monotonic() - task_start) * 1000
+        langfuse_monitor.trace_ingestion(
+            document_id=document_id,
+            user_id="unknown",
+            chunks_embedded=0,
+            captions_embedded=0,
+            latency_ms=ingestion_latency,
+            error=str(exc),
+            trace_id=trace_id,
+        )
         with Session(engine) as session:
             failed_doc = session.get(Document, uuid.UUID(document_id))
             if failed_doc is not None:

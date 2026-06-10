@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING
 from qdrant_client import QdrantClient
 
 from app.config import settings
+from app.services.langfuse_monitor import langfuse_monitor
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -154,12 +156,22 @@ class Embedder:
             return []
         model, _ = self._ensure_connected()
         wrapped = [prefix + t for t in texts]
+        start = time.monotonic()
         vectors = model.encode(
             wrapped,
             batch_size=EMBED_BATCH_SIZE,
             normalize_embeddings=True,
             convert_to_numpy=False,
         )
+        latency_ms = (time.monotonic() - start) * 1000
+        try:
+            langfuse_monitor.trace_embedding(
+                text_count=len(texts),
+                latency_ms=latency_ms,
+                model=settings.embedding_model,
+            )
+        except Exception:
+            logger.warning("Langfuse embedding trace failed", exc_info=True)
         return [v.tolist() if hasattr(v, "tolist") else list(v) for v in vectors]
 
     def point_id(self, doc_id: uuid.UUID, type_: str, content_hash: str) -> str:
