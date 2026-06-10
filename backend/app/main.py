@@ -2,9 +2,11 @@ import logging
 from contextlib import asynccontextmanager
 
 from celery.signals import worker_ready, worker_shutdown
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.config import settings
+from app.errors import AppError
 from app.routers import chat, documents, health, upload
 from app.services.embedder import embedder
 from app.services.image_captioner import image_captioner
@@ -44,6 +46,27 @@ app.include_router(health.router)
 app.include_router(upload.router)
 app.include_router(chat.router)
 app.include_router(documents.router)
+
+
+@app.exception_handler(AppError)
+async def _app_error_handler(request: Request, exc: AppError):
+    body = {
+        "detail": exc.message,
+        "code": exc.code.value,
+        "retry_after": exc.retry_after,
+    }
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
+    try:
+        langfuse_monitor.record_http_error(
+            status_code=exc.status_code,
+            code=exc.code.value,
+            message=exc.message,
+            path=str(request.url.path),
+            user_id=str(request.state.user_id) if hasattr(request.state, "user_id") else None,
+        )
+    except Exception:
+        logger.warning("Langfuse HTTP error logging failed", exc_info=True)
+    return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
 
 
 @worker_ready.connect

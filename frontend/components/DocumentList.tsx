@@ -6,9 +6,11 @@ import {
   DocumentsResponse,
   fetchDocuments,
   deleteDocument,
-  UploadError,
+  ApiError,
+  getErrorMessage,
 } from "@/lib/api-client";
 import { useChatEnabled } from "./ChatEnabledContext";
+import { useError } from "./ErrorContext";
 
 const statusConfig: Record<string, { label: string; className: string }> = {
   completed: { label: "Completed", className: "bg-green-100 text-green-700" },
@@ -21,19 +23,18 @@ const statusConfig: Record<string, { label: string; className: string }> = {
 
 export function DocumentList() {
   const { setChatEnabled } = useChatEnabled();
+  const { showError } = useError();
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [quotaUsed, setQuotaUsed] = useState(0);
   const [quotaMax, setQuotaMax] = useState(3);
   const [uploadsThisHour, setUploadsThisHour] = useState(0);
   const [uploadsMax, setUploadsMax] = useState(5);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const loadDocuments = async () => {
     try {
-      setError(null);
       const data: DocumentsResponse = await fetchDocuments();
       setDocuments(data.documents);
       setQuotaUsed(data.quota_used);
@@ -41,10 +42,10 @@ export function DocumentList() {
       setUploadsThisHour(data.uploads_this_hour);
       setUploadsMax(data.uploads_max);
     } catch (e) {
-      if (e instanceof UploadError) {
-        setError(e.detail);
+      if (e instanceof ApiError) {
+        showError(e.detail, e.code, e.retryAfter);
       } else {
-        setError("Failed to load documents.");
+        showError(getErrorMessage(e, "Failed to load documents."));
       }
     } finally {
       setLoading(false);
@@ -57,7 +58,6 @@ export function DocumentList() {
 
   const handleDelete = async (docId: string) => {
     setDeletingId(docId);
-    setError(null);
     try {
       await deleteDocument(docId);
       const remaining = documents.filter((d) => d.id !== docId);
@@ -67,10 +67,10 @@ export function DocumentList() {
         setChatEnabled(false);
       }
     } catch (e) {
-      if (e instanceof UploadError) {
-        setError(e.detail);
+      if (e instanceof ApiError) {
+        showError(e.detail, e.code, e.retryAfter);
       } else {
-        setError("Failed to delete document.");
+        showError(getErrorMessage(e, "Failed to delete document."));
       }
     } finally {
       setDeletingId(null);
@@ -86,7 +86,7 @@ export function DocumentList() {
     );
   }
 
-  if (documents.length === 0 && !error) {
+  if (documents.length === 0) {
     return null;
   }
 
@@ -108,10 +108,6 @@ export function DocumentList() {
           {uploadsMax - uploadsThisHour} uploads remaining this hour
         </p>
       </div>
-
-      {error && (
-        <p className="mb-2 text-sm text-red-600">{error}</p>
-      )}
 
       <div className="space-y-2">
         {documents.map((doc) => {

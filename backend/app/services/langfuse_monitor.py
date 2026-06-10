@@ -115,5 +115,29 @@ class LangfuseMonitor:
         except Exception:
             logger.warning("Langfuse error event failed", exc_info=True)
 
+    def record_http_error(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        path: str,
+        user_id: str | None = None,
+    ) -> None:
+        client = self._ensure_connected()
+        if client is None:
+            return
+        payload: dict[str, Any] = {
+            "status_code": status_code,
+            "code": code,
+            "message": message,
+            "path": path,
+        }
+        if user_id:
+            payload["user_id"] = user_id
+        try:
+            client.create_event(name="http_error", metadata=payload)
+        except Exception:
+            logger.warning("Langfuse HTTP error event failed", exc_info=True)
+
 
 langfuse_monitor = LangfuseMonitor()

@@ -29,14 +29,22 @@ export interface UploadSummary {
   latest_filename: string | null;
 }
 
-export class UploadError extends Error {
+export class ApiError extends Error {
   constructor(
     public status: number,
     public detail: string,
+    public code: string = "UNKNOWN",
+    public retryAfter: number | null = null,
   ) {
     super(detail);
-    this.name = "UploadError";
+    this.name = "ApiError";
   }
+}
+
+export function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.detail;
+  if (err instanceof Error) return err.message || fallback;
+  return fallback;
 }
 
 function getBackendBaseUrl(): string {
@@ -72,7 +80,12 @@ export async function uploadPdf(file: File): Promise<UploadResponse> {
   });
   const data = await response.json();
   if (!response.ok) {
-    throw new UploadError(response.status, data.detail || "Upload failed");
+    throw new ApiError(
+      response.status,
+      data.detail || "Upload failed",
+      data.code || "UNKNOWN",
+      data.retry_after ?? null,
+    );
   }
   return data as UploadResponse;
 }
@@ -84,7 +97,12 @@ export async function getUploadStatus(documentId: string): Promise<UploadStatus>
   });
   const data = await response.json();
   if (!response.ok) {
-    throw new UploadError(response.status, data.detail || "Failed to get status");
+    throw new ApiError(
+      response.status,
+      data.detail || "Failed to get status",
+      data.code || "UNKNOWN",
+      data.retry_after ?? null,
+    );
   }
   return data as UploadStatus;
 }
@@ -112,7 +130,14 @@ export async function fetchDocuments(): Promise<DocumentsResponse> {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   const data = await response.json();
-  if (!response.ok) throw new UploadError(response.status, data.detail || "Failed to fetch documents");
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      data.detail || "Failed to fetch documents",
+      data.code || "UNKNOWN",
+      data.retry_after ?? null,
+    );
+  }
   return data as DocumentsResponse;
 }
 
@@ -124,7 +149,12 @@ export async function deleteDocument(docId: string): Promise<void> {
   });
   if (!response.ok) {
     const data = await response.json();
-    throw new UploadError(response.status, data.detail || "Failed to delete document");
+    throw new ApiError(
+      response.status,
+      data.detail || "Failed to delete document",
+      data.code || "UNKNOWN",
+      data.retry_after ?? null,
+    );
   }
 }
 
@@ -136,6 +166,11 @@ export async function cleanupAll(): Promise<void> {
   });
   if (!response.ok) {
     const data = await response.json();
-    throw new UploadError(response.status, data.detail || "Failed to delete all data");
+    throw new ApiError(
+      response.status,
+      data.detail || "Failed to delete all data",
+      data.code || "UNKNOWN",
+      data.retry_after ?? null,
+    );
   }
 }

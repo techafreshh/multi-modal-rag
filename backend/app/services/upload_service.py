@@ -8,23 +8,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import Document, User
+from app.errors import AppError, ErrorCode
 from app.services.minio_service import minio_service
 from app.services.rate_limiter import rate_limiter
 
 logger = logging.getLogger(__name__)
 
 
-class UploadServiceError(Exception):
+class UploadServiceError(AppError):
     def __init__(
         self,
+        code: ErrorCode,
         message: str,
         status_code: int,
         retry_after: int | None = None,
     ) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
-        self.retry_after = retry_after
+        super().__init__(code=code, message=message, status_code=status_code, retry_after=retry_after)
 
 
 class UploadAccepted(BaseModel):
@@ -51,6 +50,7 @@ class UploadService:
         if not rate_result.allowed:
             minutes = rate_result.retry_after_seconds // 60 + 1
             raise UploadServiceError(
+                code=ErrorCode.RATE_LIMITED,
                 message=(
                     f"Upload limit reached: {settings.max_uploads_per_hour} uploads "
                     f"per hour exceeded. Retry in {minutes} minutes."
@@ -65,6 +65,7 @@ class UploadService:
         existing_count = count_result.scalar_one()
         if existing_count >= settings.max_documents_per_user:
             raise UploadServiceError(
+                code=ErrorCode.QUOTA_EXCEEDED,
                 message=(
                     f"Document quota exceeded. Max {settings.max_documents_per_user} "
                     "documents allowed. Delete an existing document first."
@@ -98,6 +99,7 @@ class UploadService:
             document.status = "failed"
             await session.commit()
             raise UploadServiceError(
+                code=ErrorCode.STORAGE_FAILED,
                 message="Failed to store upload. Please retry.",
                 status_code=500,
             ) from exc
@@ -122,6 +124,7 @@ class UploadService:
                 )
             await session.commit()
             raise UploadServiceError(
+                code=ErrorCode.ENQUEUE_FAILED,
                 message="Failed to enqueue processing task.",
                 status_code=500,
             ) from exc

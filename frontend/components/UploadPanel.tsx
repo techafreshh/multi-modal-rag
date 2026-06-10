@@ -1,7 +1,8 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { uploadPdf, UploadError } from "@/lib/api-client";
+import { uploadPdf, ApiError, getErrorMessage } from "@/lib/api-client";
+import { useError } from "./ErrorContext";
 import { UploadProgress } from "./UploadProgress";
 
 interface InFlight {
@@ -11,9 +12,9 @@ interface InFlight {
 
 export function UploadPanel() {
   const [inFlight, setInFlight] = useState<InFlight | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const { showError } = useError();
 
   const validateFile = (file: File): string | null => {
     if (file.type !== "application/pdf") {
@@ -26,20 +27,19 @@ export function UploadPanel() {
   };
 
   const handleFile = async (file: File) => {
-    setError(null);
     const validationError = validateFile(file);
     if (validationError) {
-      setError(validationError);
+      showError(validationError);
       return;
     }
     try {
       const response = await uploadPdf(file);
       setInFlight({ file, documentId: response.document_id });
     } catch (e) {
-      if (e instanceof UploadError) {
-        setError(e.detail);
+      if (e instanceof ApiError) {
+        showError(e.detail, e.code, e.retryAfter);
       } else {
-        setError("Upload failed. Please try again.");
+        showError(getErrorMessage(e, "Upload failed. Please try again."));
       }
     }
   };
@@ -77,7 +77,7 @@ export function UploadPanel() {
 
   const onFailed = (errorMsg: string) => {
     setInFlight(null);
-    setError(errorMsg);
+    showError(errorMsg);
   };
 
   if (inFlight) {
@@ -124,9 +124,6 @@ export function UploadPanel() {
         </p>
         <p className="mt-1 text-xs text-gray-400">PDF up to 100 MB</p>
       </div>
-      {error && (
-        <p className="mt-2 text-sm text-red-600">{error}</p>
-      )}
       <input
         ref={inputRef}
         type="file"

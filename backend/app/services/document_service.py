@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import ChatMessage, Document, Image
+from app.errors import AppError, ErrorCode
 from app.services.minio_service import minio_service
 from app.services.qdrant_setup import qdrant_client
 from app.services.rate_limiter import rate_limiter
@@ -19,11 +20,9 @@ logger = logging.getLogger(__name__)
 from qdrant_client.http import models as qmodels
 
 
-class DocumentServiceError(Exception):
-    def __init__(self, message: str, status_code: int) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
+class DocumentServiceError(AppError):
+    def __init__(self, message: str, status_code: int, code: ErrorCode = ErrorCode.DOCUMENT_NOT_FOUND) -> None:
+        super().__init__(code=code, message=message, status_code=status_code)
 
 
 class DocumentItem(BaseModel):
@@ -91,11 +90,11 @@ class DocumentService:
     ) -> None:
         doc = await session.get(Document, document_id)
         if doc is None:
-            raise DocumentServiceError("Document not found", 404)
+            raise DocumentServiceError("Document not found", 404, code=ErrorCode.DOCUMENT_NOT_FOUND)
         if doc.user_id != user_id:
-            raise DocumentServiceError("Not authorized", 403)
+            raise DocumentServiceError("Not authorized", 403, code=ErrorCode.NOT_AUTHORIZED)
         if doc.status in ("queued", "parsing", "captioning", "embedding"):
-            raise DocumentServiceError("Document is still processing", 409)
+            raise DocumentServiceError("Document is still processing", 409, code=ErrorCode.DOCUMENT_STILL_PROCESSING)
 
         try:
             client = qdrant_client.get_client()

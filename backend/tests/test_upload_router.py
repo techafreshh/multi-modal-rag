@@ -24,10 +24,23 @@ from .conftest import TEST_NEXTAUTH_SECRET
 
 
 def _create_test_app(db_session: AsyncSession) -> FastAPI:
+    from app.errors import AppError, http_exception_for
+    from fastapi.responses import JSONResponse
+
     app = FastAPI()
 
     async def _mock_session():
         yield db_session
+
+    @app.exception_handler(AppError)
+    async def _app_error_handler(request, exc: AppError):
+        body = {
+            "detail": exc.message,
+            "code": exc.code.value,
+            "retry_after": exc.retry_after,
+        }
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
+        return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
 
     app.dependency_overrides[get_session] = _mock_session
     app.include_router(upload.router)
@@ -84,7 +97,8 @@ class TestUploadSize:
         token = make_test_token()
 
         def _raise(*_args, **_kwargs):
-            raise PdfValidationError("File too large. Max size is 100MB.", 413)
+            from app.errors import ErrorCode
+            raise PdfValidationError("File too large. Max size is 100MB.", 413, code=ErrorCode.PDF_FILE_TOO_LARGE)
 
         monkeypatch.setattr(upload.pdf_validator, "validate_size", _raise)
 
@@ -97,7 +111,9 @@ class TestUploadSize:
                 files={"file": ("test.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert response.status_code == 413
-        assert "Max size" in response.json()["detail"]
+        body = response.json()
+        assert "Max size" in body["detail"]
+        assert body["code"] == "PDF_FILE_TOO_LARGE"
 
 
 class TestUploadPdf:
@@ -108,8 +124,10 @@ class TestUploadPdf:
         token = make_test_token()
 
         def _raise(*_args, **_kwargs):
+            from app.errors import ErrorCode
             raise PdfValidationError(
-                "Document has 24 pages. Max allowed is 10 pages.", 400
+                "Document has 24 pages. Max allowed is 10 pages.", 400,
+                code=ErrorCode.PDF_TOO_MANY_PAGES,
             )
 
         monkeypatch.setattr(upload.pdf_validator, "validate", _raise)
@@ -123,7 +141,9 @@ class TestUploadPdf:
                 files={"file": ("test.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert response.status_code == 400
-        assert "Max allowed" in response.json()["detail"]
+        body = response.json()
+        assert "Max allowed" in body["detail"]
+        assert body["code"] == "PDF_TOO_MANY_PAGES"
 
     async def test_400_when_no_images(
         self, db_session: AsyncSession, make_test_token, monkeypatch
@@ -132,9 +152,11 @@ class TestUploadPdf:
         token = make_test_token()
 
         def _raise(*_args, **_kwargs):
+            from app.errors import ErrorCode
             raise PdfValidationError(
                 "PDF does not contain any images. This app is designed for visual manuals.",
                 400,
+                code=ErrorCode.PDF_NO_IMAGES,
             )
 
         monkeypatch.setattr(upload.pdf_validator, "validate", _raise)
@@ -148,7 +170,9 @@ class TestUploadPdf:
                 files={"file": ("test.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert response.status_code == 400
-        assert "does not contain any images" in response.json()["detail"]
+        body = response.json()
+        assert "does not contain any images" in body["detail"]
+        assert body["code"] == "PDF_NO_IMAGES"
 
     async def test_400_when_invalid_pdf(
         self, db_session: AsyncSession, make_test_token, monkeypatch
@@ -157,7 +181,8 @@ class TestUploadPdf:
         token = make_test_token()
 
         def _raise(*_args, **_kwargs):
-            raise PdfValidationError("Invalid PDF file.", 400)
+            from app.errors import ErrorCode
+            raise PdfValidationError("Invalid PDF file.", 400, code=ErrorCode.PDF_INVALID)
 
         monkeypatch.setattr(upload.pdf_validator, "validate", _raise)
 
@@ -170,7 +195,9 @@ class TestUploadPdf:
                 files={"file": ("test.pdf", b"not a pdf", "application/pdf")},
             )
         assert response.status_code == 400
-        assert "Invalid PDF file" in response.json()["detail"]
+        body = response.json()
+        assert "Invalid PDF file" in body["detail"]
+        assert body["code"] == "PDF_INVALID"
 
 
 class TestUploadSuccess:
@@ -284,7 +311,11 @@ class TestUploadRateLimit:
                 files={"file": ("a.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert response.status_code == 429
-        assert "Upload limit reached" in response.json()["detail"]
+        body = response.json()
+        assert "Upload limit reached" in body["detail"]
+        assert body["code"] == "RATE_LIMITED"
+        assert body["retry_after"] is not None
+        assert body["retry_after"] > 0
         assert response.headers.get("Retry-After")
         assert int(response.headers["Retry-After"]) > 0
 
@@ -333,7 +364,9 @@ class TestUploadQuota:
                 files={"file": ("over.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert response.status_code == 403
-        assert "quota" in response.json()["detail"].lower()
+        body = response.json()
+        assert "quota" in body["detail"].lower()
+        assert body["code"] == "QUOTA_EXCEEDED"
 
 
 class TestUploadMinioFailure:
@@ -376,7 +409,9 @@ class TestUploadMinioFailure:
                 files={"file": ("fail.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert response.status_code == 500
-        assert "Failed to store upload" in response.json()["detail"]
+        body = response.json()
+        assert "Failed to store upload" in body["detail"]
+        assert body["code"] == "STORAGE_FAILED"
 
 
 class TestUploadStatus:
@@ -435,7 +470,9 @@ class TestUploadStatus:
                 headers={"Authorization": f"Bearer {token}"},
             )
         assert response.status_code == 404
-        assert "not found" in response.json()["detail"].lower()
+        body = response.json()
+        assert "not found" in body["detail"].lower()
+        assert body["code"] == "DOCUMENT_NOT_FOUND"
 
     async def test_403_when_document_owned_by_other_user(self, db_session: AsyncSession, make_test_token, monkeypatch):
         settings.nextauth_secret = TEST_NEXTAUTH_SECRET
