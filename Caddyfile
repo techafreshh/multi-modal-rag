@@ -1,6 +1,17 @@
+# Development: no domain, HTTP only
 :80 {
-    reverse_proxy /api/* localhost:8000
+    reverse_proxy /api/auth/* localhost:3000
+    reverse_proxy /api/copilotkit/* localhost:3000
     reverse_proxy /docs localhost:8000
     reverse_proxy /openapi.json localhost:8000
+    reverse_proxy /api/* localhost:8000
     reverse_proxy localhost:3000
 }
+
+# Production: uncomment and set your domain
+# mydomain.com {
+#     reverse_proxy /docs localhost:8000
+#     reverse_proxy /openapi.json localhost:8000
+#     reverse_proxy /api/* localhost:8000
+#     reverse_proxy localhost:3000
+# }
