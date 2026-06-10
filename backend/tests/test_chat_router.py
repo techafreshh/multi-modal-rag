@@ -18,10 +18,23 @@ from .conftest import TEST_NEXTAUTH_SECRET
 
 
 def _create_test_app(db_session: AsyncSession) -> FastAPI:
+    from app.errors import AppError
+    from fastapi.responses import JSONResponse
+
     app = FastAPI()
 
     async def _mock_session():
         yield db_session
+
+    @app.exception_handler(AppError)
+    async def _app_error_handler(request, exc: AppError):
+        body = {
+            "detail": exc.message,
+            "code": exc.code.value,
+            "retry_after": exc.retry_after,
+        }
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
+        return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
 
     app.dependency_overrides[get_session] = _mock_session
     app.include_router(chat.router)
@@ -125,7 +138,9 @@ class TestChatGuard:
                 json={"message": "how do I reset?"},
             )
         assert response.status_code == 403
-        assert "No processed documents found" in response.json()["detail"]
+        body = response.json()
+        assert "No processed documents found" in body["detail"]
+        assert body["code"] == "CHAT_NOT_ENABLED"
 
 
 class TestChatEmptyQuery:
@@ -144,7 +159,9 @@ class TestChatEmptyQuery:
                 json={"message": ""},
             )
         assert response.status_code == 400
-        assert "Message cannot be empty" in response.json()["detail"]
+        body = response.json()
+        assert "Message cannot be empty" in body["detail"]
+        assert body["code"] == "CHAT_MESSAGE_EMPTY"
 
     async def test_400_when_whitespace_message(
         self, db_session: AsyncSession, make_test_token
@@ -161,7 +178,9 @@ class TestChatEmptyQuery:
                 json={"message": "   "},
             )
         assert response.status_code == 400
-        assert "Message cannot be empty" in response.json()["detail"]
+        body = response.json()
+        assert "Message cannot be empty" in body["detail"]
+        assert body["code"] == "CHAT_MESSAGE_EMPTY"
 
 
 class TestChatStreaming:
@@ -361,3 +380,4 @@ class TestChatErrorHandling:
                     full_text += chunk
                 assert "event: error" in full_text
                 assert "Failed to get response from AI model" in full_text
+                assert "UPSTREAM_FAILED" in full_text

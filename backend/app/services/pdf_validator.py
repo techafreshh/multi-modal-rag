@@ -2,13 +2,12 @@ import pymupdf
 from pydantic import BaseModel
 
 from app.config import settings
+from app.errors import AppError, ErrorCode
 
 
-class PdfValidationError(Exception):
-    def __init__(self, message: str, status_code: int) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
+class PdfValidationError(AppError):
+    def __init__(self, message: str, status_code: int, code: ErrorCode = ErrorCode.PDF_INVALID) -> None:
+        super().__init__(code=code, message=message, status_code=status_code)
 
 
 class PdfValidationResult(BaseModel):
@@ -23,6 +22,7 @@ class PdfValidator:
             raise PdfValidationError(
                 message=f"File too large. Max size is {settings.max_file_size_mb}MB.",
                 status_code=413,
+                code=ErrorCode.PDF_FILE_TOO_LARGE,
             )
 
     def validate(self, data: bytes) -> PdfValidationResult:
@@ -32,6 +32,7 @@ class PdfValidator:
             raise PdfValidationError(
                 message="Invalid PDF file.",
                 status_code=400,
+                code=ErrorCode.PDF_INVALID,
             ) from e
         try:
             page_count = len(doc)
@@ -42,6 +43,7 @@ class PdfValidator:
                         f"Max allowed is {settings.max_pages_per_document} pages."
                     ),
                     status_code=400,
+                    code=ErrorCode.PDF_TOO_MANY_PAGES,
                 )
 
             image_count = sum(len(page.get_images()) for page in doc)
@@ -52,6 +54,7 @@ class PdfValidator:
                         "This app is designed for visual manuals."
                     ),
                     status_code=400,
+                    code=ErrorCode.PDF_NO_IMAGES,
                 )
 
             return PdfValidationResult(page_count=page_count, image_count=image_count)

@@ -16,10 +16,23 @@ from .conftest import TEST_NEXTAUTH_SECRET
 
 
 def _create_test_app(db_session: AsyncSession) -> FastAPI:
+    from app.errors import AppError
+    from fastapi.responses import JSONResponse
+
     app = FastAPI()
 
     async def _mock_session():
         yield db_session
+
+    @app.exception_handler(AppError)
+    async def _app_error_handler(request, exc: AppError):
+        body = {
+            "detail": exc.message,
+            "code": exc.code.value,
+            "retry_after": exc.retry_after,
+        }
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else {}
+        return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
 
     app.dependency_overrides[get_session] = _mock_session
     app.include_router(documents.router)

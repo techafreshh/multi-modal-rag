@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { getUploadStatus, UploadStatus, UploadError } from "@/lib/api-client";
+import { getUploadStatus, UploadStatus, ApiError, getErrorMessage } from "@/lib/api-client";
 
 interface Props {
   documentId: string;
@@ -32,9 +32,11 @@ export function UploadProgress({ documentId, onCompleted, onFailed }: Props) {
           onFailed(result.error || "Upload failed");
         }
       } catch (e) {
-        if (e instanceof UploadError && e.status === 404) {
-          setPolling(false);
-          onFailed("Document not found");
+        setPolling(false);
+        if (e instanceof ApiError) {
+          onFailed(e.detail);
+        } else {
+          onFailed(getErrorMessage(e, "Failed to get upload status"));
         }
       } finally {
         inFlightRef.current = false;

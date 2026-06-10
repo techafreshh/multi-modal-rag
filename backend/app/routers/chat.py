@@ -10,6 +10,7 @@ from starlette.responses import StreamingResponse
 from app.db.engine import get_session
 from app.db.models import User
 from app.dependencies import get_current_user
+from app.errors import AppError, ErrorCode
 from app.services.chat_service import ChatServiceError, chat_service
 from app.services.retriever import RetrievalResult
 
@@ -70,10 +71,10 @@ def _format_tool_call(r: RetrievalResult, message_id: str) -> str:
     return result
 
 
-def _format_error_event(detail: str) -> str:
+def _format_error_event(detail: str, code: str | None = None, retry_after: int | None = None) -> str:
     return (
         f"event: error\ndata: "
-        + json.dumps({"type": "ERROR", "detail": detail})
+        + json.dumps({"type": "ERROR", "detail": detail, "code": code, "retry_after": retry_after})
         + "\n\n"
     )
 
@@ -85,26 +86,22 @@ async def chat_endpoint(
     session: AsyncSession = Depends(get_session),
 ):
     if not request.message or not request.message.strip():
-        raise HTTPException(status_code=400, detail="Message cannot be empty")
+        raise AppError(ErrorCode.CHAT_MESSAGE_EMPTY, "Message cannot be empty", 400)
 
-    try:
-        if not await chat_service.check_chat_enabled(current_user.id):
-            raise HTTPException(
-                status_code=403,
-                detail="No processed documents found. Upload and wait for processing to complete before chatting.",
-            )
-
-        results = await chat_service.retrieve_context(
-            request.message, current_user.id
+    if not await chat_service.check_chat_enabled(current_user.id):
+        raise AppError(
+            ErrorCode.CHAT_NOT_ENABLED,
+            "No processed documents found. Upload and wait for processing to complete before chatting.",
+            403,
         )
-        context_text, sources = chat_service.assemble_context(results)
-        image_results_for_llm = [
-            r for r in results if r.type == "image_caption"
-        ]
-    except HTTPException:
-        raise
-    except ChatServiceError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message) from e
+
+    results = await chat_service.retrieve_context(
+        request.message, current_user.id
+    )
+    context_text, sources = chat_service.assemble_context(results)
+    image_results_for_llm = [
+        r for r in results if r.type == "image_caption"
+    ]
 
     message_id = str(uuid.uuid4())
 
@@ -116,10 +113,12 @@ async def chat_endpoint(
             ):
                 full_response += delta
                 yield _format_text_chunk(delta, message_id)
-        except ChatServiceError:
+        except ChatServiceError as e:
             logger.exception("Chat streaming error")
             yield _format_error_event(
-                "Failed to get response from AI model"
+                "Failed to get response from AI model",
+                code=e.code.value if hasattr(e, "code") else None,
+                retry_after=e.retry_after if hasattr(e, "retry_after") else None,
             )
             return
         except Exception:

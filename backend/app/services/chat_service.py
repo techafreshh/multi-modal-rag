@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import ChatMessage
+from app.errors import AppError, ErrorCode
 from app.services.langfuse_monitor import langfuse_monitor
 from app.services.retriever import RetrievalResult, retriever
 from app.services.redis_client import redis_client
@@ -29,11 +30,9 @@ STREAM_INITIAL_BACKOFF = 1.0
 STREAM_BACKOFF_FACTOR = 2.0
 
 
-class ChatServiceError(Exception):
-    def __init__(self, message: str, status_code: int) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
+class ChatServiceError(AppError):
+    def __init__(self, message: str, status_code: int, code: ErrorCode = ErrorCode.UPSTREAM_FAILED) -> None:
+        super().__init__(code=code, message=message, status_code=status_code)
 
 
 class ChatContextItem(BaseModel):
@@ -119,6 +118,7 @@ class ChatService:
                 raise ChatServiceError(
                     f"OpenRouter error {response.status_code}: {error_text[:200]}",
                     status_code=502,
+                    code=ErrorCode.UPSTREAM_FAILED,
                 )
             async for line in response.aiter_lines():
                 if not line.startswith("data: "):
@@ -230,6 +230,7 @@ class ChatService:
             raise ChatServiceError(
                 f"OpenRouter streaming failed after {STREAM_MAX_RETRIES} attempts: {last_exc}",
                 status_code=502,
+                code=ErrorCode.UPSTREAM_FAILED,
             )
         except ChatServiceError:
             gen_error = "streaming_failed"

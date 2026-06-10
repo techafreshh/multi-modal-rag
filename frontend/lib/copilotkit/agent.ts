@@ -2,6 +2,7 @@ import { AbstractAgent } from "@ag-ui/client";
 import type { RunAgentInput, BaseEvent } from "@ag-ui/client";
 import { Observable } from "rxjs";
 import { getSessionToken } from "@/lib/session";
+import { ApiError } from "@/lib/api-client";
 
 const FASTAPI_CHAT_URL =
   process.env.COPILOTKIT_BACKEND_URL || "http://backend:8000/chat";
@@ -37,14 +38,14 @@ export class FastApiChatAgent extends AbstractAgent {
 
           if (!res.ok) {
             subscriber.error(
-              new Error(`FastAPI returned ${res.status}: ${res.statusText}`)
+              new ApiError(res.status, `FastAPI returned ${res.status}: ${res.statusText}`, "UPSTREAM_FAILED", null)
             );
             return;
           }
 
           const reader = res.body?.getReader();
           if (!reader) {
-            subscriber.error(new Error("No response body"));
+            subscriber.error(new ApiError(0, "No response body", "NO_RESPONSE", null));
             return;
           }
 

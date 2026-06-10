@@ -8,14 +8,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Document, User
+from app.errors import AppError, ErrorCode
 from app.services.redis_client import redis_client
 
 
-class UploadStatusError(Exception):
-    def __init__(self, message: str, status_code: int) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
+class UploadStatusError(AppError):
+    def __init__(self, message: str, status_code: int, code: ErrorCode = ErrorCode.DOCUMENT_NOT_FOUND) -> None:
+        super().__init__(code=code, message=message, status_code=status_code)
 
 
 class UploadStatusStep(BaseModel):
@@ -52,9 +51,9 @@ class UploadStatusService:
     ) -> UploadStatusResult:
         doc = await session.get(Document, document_id)
         if doc is None:
-            raise UploadStatusError("Document not found", 404)
+            raise UploadStatusError("Document not found", 404, code=ErrorCode.DOCUMENT_NOT_FOUND)
         if doc.user_id != user_id:
-            raise UploadStatusError("Not authorized", 403)
+            raise UploadStatusError("Not authorized", 403, code=ErrorCode.NOT_AUTHORIZED)
 
         # If no task_id, we can't query Celery; fall back to doc.status
         if doc.task_id is None:

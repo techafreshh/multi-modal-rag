@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { SessionProvider } from "next-auth/react";
 import { CopilotKit } from "@copilotkit/react-core";
 import { Header } from "@/components/Header";
+import { ErrorProvider } from "@/components/ErrorContext";
 import { auth } from "@/lib/auth";
 import "@copilotkit/react-ui/styles.css";
 import "./globals.css";
@@ -18,8 +19,10 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
       <body>
         <CopilotKit runtimeUrl="/api/copilotkit">
           <SessionProvider session={session}>
-            <Header />
-            {children}
+            <ErrorProvider>
+              <Header />
+              {children}
+            </ErrorProvider>
           </SessionProvider>
         </CopilotKit>
       </body>
