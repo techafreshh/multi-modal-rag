@@ -13,6 +13,11 @@ class RateLimitResult(BaseModel):
 
 
 class RateLimiter:
+    async def get_count(self, user_id: uuid.UUID, key_prefix: str = "upload_count") -> int:
+        key = f"{key_prefix}:{user_id}"
+        value = await redis_client.get(key)
+        return int(value) if value else 0
+
     async def check_and_increment(
         self,
         user_id: uuid.UUID,

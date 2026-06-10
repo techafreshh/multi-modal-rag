@@ -1,6 +1,7 @@
 "use client";
 
 import { CopilotSidebar } from "@copilotkit/react-core/v2";
+import { DocumentList } from "./DocumentList";
 import { ImageRenderer } from "./ImageRenderer";
 import { UploadPanel } from "./UploadPanel";
 import { useChatEnabled } from "./ChatEnabledContext";
@@ -19,6 +20,7 @@ export function ChatShell() {
     >
       {() => (
         <>
+          <DocumentList />
           <UploadPanel />
           <ImageRenderer />
         </>
