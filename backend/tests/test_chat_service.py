@@ -308,3 +308,67 @@ class TestPersistMessages:
         assert messages[1].content == "test response"
         sources = json.loads(messages[1].sources_json)
         assert sources[0]["type"] == "text"
+
+
+class TestStreamLlmUserId:
+    @pytest.mark.asyncio
+    async def test_passes_user_id_to_trace_generation(self, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        async def _fake_sse(*args, **kwargs):
+            yield "Hello"
+            if False:
+                yield
+
+        monkeypatch.setattr(chat_service, "_stream_sse", _fake_sse)
+
+        with patch("app.services.chat_service.langfuse_monitor") as mock_mon:
+            async for _ in chat_service.stream_llm_response(
+                "query", "context", [], user_id="user-123"
+            ):
+                pass
+
+            mock_mon.trace_generation.assert_called_once()
+            call_kwargs = mock_mon.trace_generation.call_args.kwargs
+            assert call_kwargs["user_id"] == "user-123"
+
+    @pytest.mark.asyncio
+    async def test_defaults_user_id_to_unknown(self, monkeypatch):
+        from unittest.mock import patch
+
+        async def _fake_sse(*args, **kwargs):
+            yield "Hello"
+            if False:
+                yield
+
+        monkeypatch.setattr(chat_service, "_stream_sse", _fake_sse)
+
+        with patch("app.services.chat_service.langfuse_monitor") as mock_mon:
+            async for _ in chat_service.stream_llm_response(
+                "query", "context", []
+            ):
+                pass
+
+            mock_mon.trace_generation.assert_called_once()
+            call_kwargs = mock_mon.trace_generation.call_args.kwargs
+            assert call_kwargs["user_id"] == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_passes_trace_id_to_trace_generation(self, monkeypatch):
+        from unittest.mock import patch
+
+        async def _fake_sse(*args, **kwargs):
+            yield "Hello"
+            if False:
+                yield
+
+        monkeypatch.setattr(chat_service, "_stream_sse", _fake_sse)
+
+        with patch("app.services.chat_service.langfuse_monitor") as mock_mon:
+            async for _ in chat_service.stream_llm_response(
+                "query", "context", [], user_id="u", trace_id="trace-abc"
+            ):
+                pass
+
+            call_kwargs = mock_mon.trace_generation.call_args.kwargs
+            assert call_kwargs["trace_id"] == "trace-abc"

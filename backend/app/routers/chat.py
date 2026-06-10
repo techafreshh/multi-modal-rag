@@ -12,6 +12,7 @@ from app.db.models import User
 from app.dependencies import get_current_user
 from app.errors import AppError, ErrorCode
 from app.services.chat_service import ChatServiceError, chat_service
+from app.services.langfuse_monitor import langfuse_monitor
 from app.services.retriever import RetrievalResult
 
 logger = logging.getLogger(__name__)
@@ -95,8 +96,15 @@ async def chat_endpoint(
             403,
         )
 
+    trace_id = langfuse_monitor.start_trace(
+        name="chat_request",
+        user_id=str(current_user.id),
+        session_id=request.session_id,
+        input={"message": request.message},
+    )
+
     results = await chat_service.retrieve_context(
-        request.message, current_user.id
+        request.message, current_user.id, trace_id=trace_id
     )
     context_text, sources = chat_service.assemble_context(results)
     image_results_for_llm = [
@@ -109,7 +117,8 @@ async def chat_endpoint(
         full_response = ""
         try:
             async for delta in chat_service.stream_llm_response(
-                request.message, context_text, image_results_for_llm
+                request.message, context_text, image_results_for_llm,
+                user_id=str(current_user.id), trace_id=trace_id,
             ):
                 full_response += delta
                 yield _format_text_chunk(delta, message_id)

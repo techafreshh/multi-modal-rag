@@ -1,6 +1,12 @@
+import logging
+import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+
+from app.services.langfuse_monitor import langfuse_monitor
+
+logger = logging.getLogger(__name__)
 
 
 class DoclingParseError(Exception):
@@ -49,11 +55,30 @@ class DoclingParser:
         from docling_core.types.doc import ImageRefMode, PictureItem
 
         converter = self._get_converter()
+        start = time.monotonic()
         try:
             result = converter.convert(source=pdf_path, raises_on_error=False)
         except Exception as exc:
+            latency_ms = (time.monotonic() - start) * 1000
+            try:
+                langfuse_monitor.trace_parsing(
+                    pdf_path=str(pdf_path),
+                    latency_ms=latency_ms,
+                    error=str(exc),
+                )
+            except Exception:
+                logger.warning("Langfuse parsing trace failed", exc_info=True)
             raise DoclingParseError(f"Docling convert failed: {exc}") from exc
         if result.status != ConversionStatus.SUCCESS:
+            latency_ms = (time.monotonic() - start) * 1000
+            try:
+                langfuse_monitor.trace_parsing(
+                    pdf_path=str(pdf_path),
+                    latency_ms=latency_ms,
+                    error=f"Docling conversion status: {result.status}",
+                )
+            except Exception:
+                logger.warning("Langfuse parsing trace failed", exc_info=True)
             raise DoclingParseError(f"Docling conversion status: {result.status}")
         markdown = result.document.export_to_markdown(
             image_mode=ImageRefMode.PLACEHOLDER
@@ -86,6 +111,16 @@ class DoclingParser:
             page_texts[page_no] = page.export_to_markdown(
                 image_mode=ImageRefMode.PLACEHOLDER
             )
+        latency_ms = (time.monotonic() - start) * 1000
+        try:
+            langfuse_monitor.trace_parsing(
+                pdf_path=str(pdf_path),
+                page_count=len(result.document.pages),
+                image_count=len(images),
+                latency_ms=latency_ms,
+            )
+        except Exception:
+            logger.warning("Langfuse parsing trace failed", exc_info=True)
         return ParseResult(
             page_count=len(result.document.pages),
             markdown=markdown,

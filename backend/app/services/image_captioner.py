@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 
 from app.config import settings
+from app.services.langfuse_monitor import langfuse_monitor
 
 logger = logging.getLogger(__name__)
 
@@ -60,43 +61,78 @@ class ImageCaptioner:
             "Content-Type": "application/json",
         }
         last_exc: Exception | None = None
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                response = client.post(
-                    "/chat/completions",
-                    json=payload,
-                    headers=headers,
-                )
-                if response.status_code >= 500 or response.status_code in (408, 429):
-                    last_exc = ImageCaptionerError(
-                        f"OpenRouter transient error {response.status_code}: {response.text[:200]}"
+        start = time.monotonic()
+        try:
+            for attempt in range(1, MAX_RETRIES + 1):
+                try:
+                    response = client.post(
+                        "/chat/completions",
+                        json=payload,
+                        headers=headers,
                     )
+                    if response.status_code >= 500 or response.status_code in (408, 429):
+                        last_exc = ImageCaptionerError(
+                            f"OpenRouter transient error {response.status_code}: {response.text[:200]}"
+                        )
+                        logger.warning(
+                            "OpenRouter transient error on attempt %d/%d (status=%d)",
+                            attempt,
+                            MAX_RETRIES,
+                            response.status_code,
+                        )
+                    else:
+                        response.raise_for_status()
+                        caption_text = self._extract_caption(response.json())
+                        latency_ms = (time.monotonic() - start) * 1000
+                        try:
+                            langfuse_monitor.trace_captioning(
+                                model=settings.openrouter_model_captioning,
+                                image_path=str(path),
+                                latency_ms=latency_ms,
+                                caption=caption_text,
+                            )
+                        except Exception:
+                            logger.warning("Langfuse captioning trace failed", exc_info=True)
+                        return caption_text
+                except httpx.HTTPStatusError as exc:
+                    latency_ms = (time.monotonic() - start) * 1000
+                    try:
+                        langfuse_monitor.trace_captioning(
+                            model=settings.openrouter_model_captioning,
+                            image_path=str(path),
+                            latency_ms=latency_ms,
+                            error=str(exc),
+                        )
+                    except Exception:
+                        logger.warning("Langfuse captioning trace failed", exc_info=True)
+                    raise ImageCaptionerError(
+                        f"OpenRouter permanent error {exc.response.status_code}: {exc.response.text[:200]}"
+                    ) from exc
+                except httpx.TransportError as exc:
+                    last_exc = ImageCaptionerError(f"OpenRouter transport error: {exc}")
                     logger.warning(
-                        "OpenRouter transient error on attempt %d/%d (status=%d)",
+                        "OpenRouter transport error on attempt %d/%d: %s",
                         attempt,
                         MAX_RETRIES,
-                        response.status_code,
+                        exc,
                     )
-                else:
-                    response.raise_for_status()
-                    return self._extract_caption(response.json())
-            except httpx.HTTPStatusError as exc:
-                raise ImageCaptionerError(
-                    f"OpenRouter permanent error {exc.response.status_code}: {exc.response.text[:200]}"
-                ) from exc
-            except httpx.TransportError as exc:
-                last_exc = ImageCaptionerError(f"OpenRouter transport error: {exc}")
-                logger.warning(
-                    "OpenRouter transport error on attempt %d/%d: %s",
-                    attempt,
-                    MAX_RETRIES,
-                    exc,
+                if attempt < MAX_RETRIES:
+                    time.sleep(INITIAL_BACKOFF_SECONDS * (BACKOFF_FACTOR ** (attempt - 1)))
+            latency_ms = (time.monotonic() - start) * 1000
+            try:
+                langfuse_monitor.trace_captioning(
+                    model=settings.openrouter_model_captioning,
+                    image_path=str(path),
+                    latency_ms=latency_ms,
+                    error=str(last_exc),
                 )
-            if attempt < MAX_RETRIES:
-                time.sleep(INITIAL_BACKOFF_SECONDS * (BACKOFF_FACTOR ** (attempt - 1)))
-        raise ImageCaptionerError(
-            f"OpenRouter captioning failed after {MAX_RETRIES} attempts: {last_exc}"
-        )
+            except Exception:
+                logger.warning("Langfuse captioning trace failed", exc_info=True)
+            raise ImageCaptionerError(
+                f"OpenRouter captioning failed after {MAX_RETRIES} attempts: {last_exc}"
+            )
+        except ImageCaptionerError:
+            raise
 
     @staticmethod
     def _encode_image_data_url(path: Path) -> str:
