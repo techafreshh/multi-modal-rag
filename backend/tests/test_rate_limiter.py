@@ -51,3 +51,24 @@ class TestTtl:
         await rate_limiter.check_and_increment(user_id, limit=5, ttl=3600)
         ttl = await redis_client.ttl(f"upload_count:{user_id}")
         assert ttl > 0
+
+
+class TestGetCount:
+    async def test_returns_zero_when_no_key(self, rate_limiter: RateLimiter):
+        user_id = uuid.uuid4()
+        count = await rate_limiter.get_count(user_id)
+        assert count == 0
+
+    async def test_returns_current_count(self, rate_limiter: RateLimiter):
+        user_id = uuid.uuid4()
+        await rate_limiter.check_and_increment(user_id, limit=5)
+        await rate_limiter.check_and_increment(user_id, limit=5)
+        count = await rate_limiter.get_count(user_id)
+        assert count == 2
+
+    async def test_does_not_increment(self, rate_limiter: RateLimiter):
+        user_id = uuid.uuid4()
+        await rate_limiter.check_and_increment(user_id, limit=5)
+        count1 = await rate_limiter.get_count(user_id)
+        count2 = await rate_limiter.get_count(user_id)
+        assert count1 == count2 == 1

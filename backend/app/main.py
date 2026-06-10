@@ -5,7 +5,7 @@ from celery.signals import worker_ready, worker_shutdown
 from fastapi import FastAPI
 
 from app.config import settings
-from app.routers import chat, health, upload
+from app.routers import chat, documents, health, upload
 from app.services.embedder import embedder
 from app.services.image_captioner import image_captioner
 from app.services.langfuse_monitor import langfuse_monitor
@@ -43,6 +43,7 @@ app = FastAPI(
 app.include_router(health.router)
 app.include_router(upload.router)
 app.include_router(chat.router)
+app.include_router(documents.router)
 
 
 @worker_ready.connect

@@ -88,3 +88,54 @@ export async function getUploadStatus(documentId: string): Promise<UploadStatus>
   }
   return data as UploadStatus;
 }
+
+export interface DocumentItem {
+  id: string;
+  filename: string;
+  page_count: number;
+  status: string;
+  image_count: number;
+  created_at: string;
+}
+
+export interface DocumentsResponse {
+  documents: DocumentItem[];
+  quota_used: number;
+  quota_max: number;
+  uploads_this_hour: number;
+  uploads_max: number;
+}
+
+export async function fetchDocuments(): Promise<DocumentsResponse> {
+  const token = getClientSessionToken();
+  const response = await fetch(`${getBackendBaseUrl()}/documents`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  const data = await response.json();
+  if (!response.ok) throw new UploadError(response.status, data.detail || "Failed to fetch documents");
+  return data as DocumentsResponse;
+}
+
+export async function deleteDocument(docId: string): Promise<void> {
+  const token = getClientSessionToken();
+  const response = await fetch(`${getBackendBaseUrl()}/documents/${docId}`, {
+    method: "DELETE",
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!response.ok) {
+    const data = await response.json();
+    throw new UploadError(response.status, data.detail || "Failed to delete document");
+  }
+}
+
+export async function cleanupAll(): Promise<void> {
+  const token = getClientSessionToken();
+  const response = await fetch(`${getBackendBaseUrl()}/cleanup/all`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!response.ok) {
+    const data = await response.json();
+    throw new UploadError(response.status, data.detail || "Failed to delete all data");
+  }
+}
